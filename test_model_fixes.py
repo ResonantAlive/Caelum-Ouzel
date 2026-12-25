@@ -54,6 +54,18 @@ class PackedFP8Tests(unittest.TestCase):
         torch.testing.assert_close(actual.loss, output.loss)
 
 
+class CrossEntropyBackendTests(unittest.TestCase):
+    def test_missing_liger_allows_cpu_and_sparse_loss(self):
+        with patch("model.LigerFusedLinearCrossEntropyLoss", None):
+            model = tiny_model(linear_cross_entropy_backend="liger")
+        x = torch.tensor([[1, 2, 3]])
+        y = torch.tensor([[-100, 3, 4]])
+        dense = model(x, y, return_logits=False)
+        sparse = model(x, y, return_logits=False, sparse_loss=True)
+        torch.testing.assert_close(dense.loss, sparse.loss)
+        dense.loss.backward()
+
+
 class DPOAlignmentTests(unittest.TestCase):
     def test_equal_length_pair_aligns_flattened_rows_for_fp8(self):
         from trainDPO import collate

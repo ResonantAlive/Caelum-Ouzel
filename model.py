@@ -875,10 +875,6 @@ class GPT(nn.Module):
         if config.tie_weights:
             self.lm_head.weight = self.token_embedding.weight
         requested_ce = config.linear_cross_entropy_backend
-        if requested_ce == "liger" and LigerFusedLinearCrossEntropyLoss is None:
-            raise RuntimeError(
-                "linear_cross_entropy_backend='liger' requires liger-kernel"
-            )
         self.linear_cross_entropy_backend = (
             "liger"
             if requested_ce == "auto"
@@ -891,6 +887,7 @@ class GPT(nn.Module):
                 reduction="mean",
             )
             if self.linear_cross_entropy_backend == "liger"
+            and LigerFusedLinearCrossEntropyLoss is not None
             else None
         )
 
@@ -1130,6 +1127,11 @@ class GPT(nn.Module):
             ):
                 flat_hidden = x.reshape(-1, x.size(-1))
                 if self.linear_cross_entropy_backend == "liger":
+                    if self.fused_linear_cross_entropy is None:
+                        raise RuntimeError(
+                            "linear_cross_entropy_backend='liger' requires liger-kernel "
+                            "for dense CUDA loss"
+                        )
                     lm_loss = self._liger_linear_cross_entropy(
                         flat_hidden,
                         flat_targets,
