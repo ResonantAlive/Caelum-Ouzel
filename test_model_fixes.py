@@ -69,3 +69,18 @@ class DPOAlignmentTests(unittest.TestCase):
         self.assertEqual(longest, 13)
         self.assertEqual(cu.tolist(), [0, 13, 26])
         self.assertTrue(y[~mask].eq(-100).all())
+
+    def test_padding_outside_context_uses_real_positions(self):
+        from trainDPO import collate
+
+        model = tiny_model(block_size=13).eval()
+        pair = (([1] * 13, [2] * 13), ([1] * 10, [3] * 10))
+        x, y, mask, _, _, cu, longest = collate([pair], [0], 0, torch.device("cpu"))
+        self.assertGreater(x.size(1), model.config.block_size)
+        padded = model(x, targets=y, attention_mask=mask,
+                       padded_cu_seqlens=cu, padded_max_seqlen=longest)
+        for row, (ids, _) in enumerate(pair):
+            ref = model(torch.tensor([ids]))
+            torch.testing.assert_close(padded.logits[row, :len(ids)], ref.logits[0])
+        with self.assertRaisesRegex(ValueError, "exceeds block_size"):
+            model(x, attention_mask=mask, padded_max_seqlen=14, padded_cu_seqlens=cu)

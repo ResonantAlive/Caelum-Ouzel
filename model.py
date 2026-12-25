@@ -1025,7 +1025,8 @@ class GPT(nn.Module):
         collect_router_metrics: bool = False,
     ) -> ModelOutput:
         _, seq_len = input_ids.shape
-        context_len = int(max_seqlen or seq_len)
+        padded = padded_cu_seqlens is not None and attention_mask is not None
+        context_len = int((padded_max_seqlen if padded else max_seqlen) or seq_len)
         if context_len > self.config.block_size:
             raise ValueError(
                 f"context length {context_len} exceeds block_size={self.config.block_size}"
@@ -1037,6 +1038,12 @@ class GPT(nn.Module):
         if x.is_cuda and torch.is_autocast_enabled():
             x = x.to(torch.get_autocast_dtype("cuda"))
         x = self.drop(x)
+        if padded and seq_len > self.config.block_size:
+            # DPO right-padding can exceed the RoPE table. Only real positions
+            # need a rotation, and the padding is masked out of attention.
+            if position_ids is None:
+                position_ids = torch.arange(seq_len, device=input_ids.device)[None, :]
+            position_ids = position_ids.masked_fill(~attention_mask.bool(), 0)
         cos, sin = self._rope_cache(seq_len, input_ids.device, position_ids)
         # All 28 blocks reuse the same cache. Cast it once here rather than
         # issuing two dtype conversions from every attention layer.
