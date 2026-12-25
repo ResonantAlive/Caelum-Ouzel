@@ -258,8 +258,10 @@ def collate(
     for index in indices:
         chosen, rejected = dataset[index]
         sequences.extend((chosen, rejected))
-    # Batch size one has no padding and can use flash_attn_func directly.
-    multiple = 0 if len(sequences) == 2 and len(sequences[0][0]) == len(sequences[1][0]) else 16
+    # Two equal rows can use fixed attention only if their combined length
+    # already satisfies TE's 8-row FP8 alignment.
+    equal_pair = len(sequences) == 2 and len(sequences[0][0]) == len(sequences[1][0])
+    multiple = 4 if equal_pair else 16
     inputs, labels, mask = pad_sequences(sequences, pad_id, multiple_of=multiple)
     # Decide this on the host before transfer. Calling attention_mask.all() on
     # CUDA and converting it to bool synchronizes the full preceding stream.

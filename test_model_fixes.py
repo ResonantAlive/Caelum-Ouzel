@@ -52,3 +52,20 @@ class PackedFP8Tests(unittest.TestCase):
         output = forward(batch)
         actual = forward(padded)
         torch.testing.assert_close(actual.loss, output.loss)
+
+
+class DPOAlignmentTests(unittest.TestCase):
+    def test_equal_length_pair_aligns_flattened_rows_for_fp8(self):
+        from trainDPO import collate
+
+        pair = (([1] * 13, [2] * 13), ([1] * 13, [3] * 13))
+        x, y, mask, full, supervised, cu, longest = collate(
+            [pair], [0], 0, torch.device("cpu")
+        )
+        self.assertEqual(x.numel() % 8, 0)
+        self.assertEqual(mask.sum().item(), 26)
+        self.assertEqual(supervised, 26)
+        self.assertFalse(full)
+        self.assertEqual(longest, 13)
+        self.assertEqual(cu.tolist(), [0, 13, 26])
+        self.assertTrue(y[~mask].eq(-100).all())
