@@ -1228,6 +1228,7 @@ class GPT(nn.Module):
         top_k: int | None = 50,
         eos_token_id: int | None = None,
     ) -> torch.Tensor:
+        """Generate tokens, filling finished rows with EOS until all rows finish."""
         # TE FP8 Linear requires the flattened token count to be divisible by
         # eight. Autoregressive decoding changes that count every token, so
         # disable only the TE FP8 context here and retain CUDA BF16 autocast.
@@ -1237,6 +1238,10 @@ class GPT(nn.Module):
             te.autocast(enabled=False)
             if self.config.use_transformer_engine and te is not None
             else nullcontext()
+        )
+        finished = (
+            torch.zeros((input_ids.size(0), 1), dtype=torch.bool, device=input_ids.device)
+            if eos_token_id is not None else None
         )
         with fp8_disabled:
             for _ in range(max_new_tokens):
@@ -1252,8 +1257,11 @@ class GPT(nn.Module):
                         ).values[:, [-1]]
                         logits = logits.masked_fill(logits < threshold, float("-inf"))
                     next_id = torch.multinomial(torch.softmax(logits, dim=-1), 1)
+                if finished is not None:
+                    next_id = next_id.masked_fill(finished, eos_token_id)
+                    finished |= next_id.eq(eos_token_id)
                 input_ids = torch.cat((input_ids, next_id), dim=1)
-                if eos_token_id is not None and torch.all(next_id == eos_token_id):
+                if finished is not None and finished.all():
                     break
         return input_ids
 

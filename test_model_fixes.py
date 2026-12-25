@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -84,6 +85,19 @@ class RouterPrecisionTests(unittest.TestCase):
                                  [gemm_dtype] * 2)
                 self.assertEqual(aux.dtype, torch.float32)
                 self.assertEqual(z.dtype, torch.float32)
+
+
+class GenerationTests(unittest.TestCase):
+    def test_rows_finish_at_different_steps(self):
+        model = tiny_model().eval()
+        tokens = torch.tensor([[3, 4], [5, 3]])
+        outputs = [SimpleNamespace(logits=torch.nn.functional.one_hot(
+            step[:, None], num_classes=64).float()) for step in tokens]
+        with patch.object(model, "forward", side_effect=outputs) as forward:
+            result = model.generate(torch.tensor([[1], [2]]), 8,
+                                    temperature=0, eos_token_id=3)
+        self.assertEqual(result.tolist(), [[1, 3, 3], [2, 4, 3]])
+        self.assertEqual(forward.call_count, 2)
 
 
 class DPOAlignmentTests(unittest.TestCase):
