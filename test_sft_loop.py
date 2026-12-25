@@ -62,3 +62,27 @@ def test_sft_perplexity_uses_only_language_model_loss(tmp_path):
     metrics = dashboard.return_value.log.call_args.kwargs
     assert metrics["loss"] > metrics["lm_loss"]
     assert metrics["ppl"] == math.exp(metrics["lm_loss"])
+
+
+def test_bf16_sft_with_te_does_not_check_fp8_support():
+    from types import SimpleNamespace
+    import pytest
+
+    class ReachedModelConstruction(Exception):
+        pass
+
+    with (
+        patch.object(sys, "argv", ["trainSFT.py", "--no-fp8", "--te"]),
+        patch.object(trainSFT, "configure_runtime"),
+        patch.object(trainSFT, "get_device", return_value=torch.device("cuda:0")),
+        patch.object(torch.cuda, "set_device"),
+        patch.object(trainSFT, "load_tokenizer"),
+        patch.object(trainSFT, "_sha256_file", return_value="fixture"),
+        patch.object(trainSFT, "token_id", return_value=0),
+        patch.object(trainSFT, "SFTPackedBatcher", return_value=SimpleNamespace(total_tokens=1)),
+        patch.object(trainSFT, "transformer_engine_status", return_value=(False, "no FP8")),
+        patch.object(trainSFT, "transformer_engine_available", return_value=True),
+        patch.object(trainSFT, "build_model", side_effect=ReachedModelConstruction),
+        pytest.raises(ReachedModelConstruction),
+    ):
+        trainSFT.main()

@@ -17,7 +17,11 @@ import torch
 from tqdm import tqdm
 
 from data import PackedBatch, SFTPackedBatcher
-from model import estimate_parameter_count, flash_attention_backend
+from model import (
+    estimate_parameter_count,
+    flash_attention_backend,
+    transformer_engine_available,
+)
 from training_utils import (
     DEFAULT_CONFIG,
     build_grad_scaler,
@@ -407,11 +411,10 @@ def main() -> None:
         and not args.smoke
     )
     if use_te:
-        available, reason = transformer_engine_status()
         if device.type != "cuda":
             raise SystemExit("Transformer Engine training requires a CUDA device")
-        if not available:
-            raise SystemExit(f"Transformer Engine requested but unavailable: {reason}")
+        if not transformer_engine_available():
+            raise SystemExit("Transformer Engine was requested but could not be imported")
     model = build_model(
         config,
         tokenizer,
