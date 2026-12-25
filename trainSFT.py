@@ -14,7 +14,7 @@ from pathlib import Path
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
-from tqdm import trange
+from tqdm import tqdm
 
 from data import PackedBatch, SFTPackedBatcher
 from model import estimate_parameter_count, flash_attention_backend
@@ -146,6 +146,7 @@ def to_device(batch: PackedBatch, device: torch.device) -> PackedBatch:
         max_seqlen=batch.max_seqlen,
         valid_len=batch.valid_len,
         loss_mask=batch.loss_mask.to(device, non_blocking=non_blocking),
+        source_tokens=batch.source_tokens,
     )
 
 
@@ -376,9 +377,11 @@ def main() -> None:
     if min(tokens_per_microbatch, grad_accum, max_seq_len) <= 0:
         raise ValueError("tokens-per-microbatch, grad-accum and max-seq-len must be positive")
     epochs = 1 if args.smoke else int(section.get("epochs", 1))
+    tokens_per_step = tokens_per_microbatch * grad_accum
+    target_packed_tokens = batcher.total_tokens * epochs
     max_steps = max(
         1,
-        math.ceil(batcher.total_tokens * epochs / (tokens_per_microbatch * grad_accum)),
+        math.ceil(target_packed_tokens / tokens_per_step),
     )
 
     fp8_enabled = (
@@ -644,28 +647,26 @@ def main() -> None:
 
     print(
         f"SFT records={len(batcher.train_docs):,} tokens={batcher.total_tokens:,} "
-        f"steps={max_steps:,} fp8={fp8_enabled} flash={flash_attention_backend()} "
+        f"min_steps={max_steps:,} fp8={fp8_enabled} flash={flash_attention_backend()} "
         f"compile={compile_enabled} prefetch={prefetcher is not None}",
         flush=True,
     )
     model.train()
     benchmark_steps = max(0, int(args.benchmark_steps))
-    final_step = (
-        min(max_steps, start_step + benchmark_steps)
-        if benchmark_steps
-        else max_steps
-    )
     if benchmark_steps:
         print(
-            f"benchmark mode: {final_step - start_step} optimizer steps; "
+            f"benchmark mode: up to {benchmark_steps} optimizer steps; "
             "evaluation and checkpoint writes are disabled",
             flush=True,
         )
-    progress = trange(start_step, final_step, desc="sft")
+    progress = (
+        tqdm(total=benchmark_steps, desc="sft")
+        if benchmark_steps
+        else tqdm(total=target_packed_tokens, initial=packed_tokens_seen, unit="tok", desc="sft")
+    )
     last_val = float("nan")
-    target_packed_tokens = batcher.total_tokens * epochs
     wall_start = time.perf_counter()
-    session_start_packed_tokens = packed_tokens_seen
+    session_compute_tokens = 0
 
     def checkpoint_extra() -> dict:
         return {
@@ -677,7 +678,10 @@ def main() -> None:
         }
 
     stopped_for_nonfinite = False
-    for step in progress:
+    step = start_step
+    while packed_tokens_seen < target_packed_tokens and (
+        not benchmark_steps or step - start_step < benchmark_steps
+    ):
         if stop["requested"]:
             if not benchmark_steps:
                 save_checkpoint(
@@ -692,9 +696,7 @@ def main() -> None:
                 )
             break
         remaining_packed = target_packed_tokens - packed_tokens_seen
-        if remaining_packed <= 0:
-            break
-        full_step = remaining_packed >= tokens_per_microbatch * grad_accum
+        full_step = remaining_packed >= tokens_per_step
         if prefetcher is not None and not full_step:
             # A partial final step cannot consume fixed-size prefetched items.
             # Rewind only the producer's unconsumed run-ahead, then pack the
@@ -704,7 +706,7 @@ def main() -> None:
             prefetcher = None
             batcher.load_state_dict(committed)
         lr = cosine_lr(
-            step,
+            packed_tokens_seen // tokens_per_step,
             max_steps,
             warmup,
             float(section.get("learning_rate", 1e-5)),
@@ -725,7 +727,8 @@ def main() -> None:
         microbatch_packed: list[int] = []
         should_log = (
             (step + 1) % log_interval == 0
-            or step + 1 == final_step
+            or remaining_packed <= tokens_per_step
+            or (benchmark_steps and step + 1 - start_step == benchmark_steps)
             or (
                 not benchmark_steps
                 and eval_interval
@@ -739,15 +742,15 @@ def main() -> None:
         elif device.type != "cuda" and should_log:
             cpu_step_start = time.perf_counter()
         for _ in range(grad_accum):
-            microbatch_tokens = min(tokens_per_microbatch, remaining_packed)
-            if microbatch_tokens <= 0:
+            if remaining_packed <= 0:
                 break
             cpu_batch = (
                 prefetcher.next()
                 if prefetcher is not None
                 else batcher.next_batch(
-                    tokens_per_microbatch=microbatch_tokens,
+                    tokens_per_microbatch=tokens_per_microbatch,
                     max_seq_len=max_seq_len,
+                    max_source_tokens=remaining_packed,
                 )
             )
             batch_supervised = int(cpu_batch.loss_mask.sum())
@@ -756,8 +759,8 @@ def main() -> None:
             microbatch_packed.append(cpu_batch.valid_len)
             supervised += batch_supervised
             step_flops += _training_flops(raw_model.config, cpu_batch)
-            packed_tokens_seen += cpu_batch.valid_len
-            remaining_packed -= cpu_batch.valid_len
+            packed_tokens_seen += cpu_batch.source_tokens
+            remaining_packed -= cpu_batch.source_tokens
 
         # The model reports a mean CE for each packed microbatch. Weighting by
         # its supervised-token count makes this exactly the mean over the whole
@@ -854,6 +857,7 @@ def main() -> None:
         scaler.update()
         tokens_seen += supervised
         step_packed_tokens = sum(microbatch_packed)
+        session_compute_tokens += step_packed_tokens
         if device.type == "cuda" and should_log:
             end_event.record()
             end_event.synchronize()
@@ -885,7 +889,7 @@ def main() -> None:
             compute_tokens_per_second = step_packed_tokens / max(step_seconds, 1e-9)
             useful_tflops = step_flops / max(step_seconds, 1e-9) / 1e12
             end_to_end_tokens_per_second = (
-                (packed_tokens_seen - session_start_packed_tokens)
+                session_compute_tokens
                 / max(time.perf_counter() - wall_start, 1e-9)
             )
             dashboard.log(
@@ -920,7 +924,6 @@ def main() -> None:
 
         if not benchmark_steps and (
             (save_interval > 0 and (step + 1) % save_interval == 0)
-            or step + 1 == final_step
             or packed_tokens_seen >= target_packed_tokens
         ):
             save_checkpoint(
@@ -933,7 +936,10 @@ def main() -> None:
                 keep_last=keep_last,
                 scaler=scaler,
             )
+        step += 1
+        progress.update(1 if benchmark_steps else packed_tokens_seen - step_packed_tokens_seen)
 
+    progress.close()
     if prefetcher is not None:
         prefetcher.close()
     dashboard.close()

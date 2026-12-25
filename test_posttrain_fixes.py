@@ -160,3 +160,39 @@ def test_sft_cache_detects_same_size_source_edit_with_preserved_mtime(tmp_path):
         second = SFTPackedBatcher(path, tokenizer, **options)
     assert first.train_docs[0][0][-2] == ord("a")
     assert second.train_docs[0][0][-2] == ord("b")
+
+
+def test_sft_replays_split_dialogue_context_and_counts_source_targets_once(tmp_path):
+    import numpy as np
+
+    import trainSFT
+    from data import SFTPackedBatcher
+
+    path = tmp_path / "data.jsonl"
+    path.write_text('{"prompt":"Q","response":"a"}\n', encoding="utf-8")
+    options = dict(pad_id=0, eos_id=1, val_records=0, max_records=None, seed=0, use_cache=False)
+    batcher = SFTPackedBatcher(path, CharacterTokenizer(), **options)
+    batcher.train_docs = [
+        (np.array([1, 2, 3]), np.array([False, False, True])),
+        (np.array([4, 5, 6, 7, 8]), np.array([False, False, True, True, True])),
+    ]
+    # Force a pack cut after the first supervised target in the second dialogue.
+    batcher._order = np.array([0, 1])
+    batcher._order_epoch = 0
+    pack = dict(tokens_per_microbatch=4, max_seq_len=4)
+    first = batcher.next_batch(**pack)
+    assert first.targets.tolist() == [[-100, 3, -100, 6]]
+    saved = trainSFT._snapshot_batcher_state(batcher)
+    second = batcher.next_batch(**pack, max_source_tokens=2)
+    assert second.input_ids.tolist() == [[4, 5, 6, 7]]
+    assert second.targets.tolist() == [[-100, -100, 7, 8]]
+    assert second.position_ids.tolist() == [[0, 1, 2, 3]]
+    assert second.cu_seqlens.tolist() == [0, 4]
+    assert second.valid_len == 4
+    assert first.source_tokens + second.source_tokens == batcher.total_tokens == 6
+    assert trainSFT.to_device(second, torch.device("cpu")).source_tokens == 2
+    assert batcher.train_ptr == 2 and batcher.pending["train"] is None
+    batcher.load_state_dict(saved)
+    resumed = batcher.next_batch(**pack, max_source_tokens=2)
+    torch.testing.assert_close(resumed.targets, second.targets)
+    assert resumed.source_tokens == second.source_tokens

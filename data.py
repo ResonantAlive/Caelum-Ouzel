@@ -37,6 +37,7 @@ class PackedBatch:
     max_seqlen: int
     valid_len: int
     loss_mask: torch.Tensor
+    source_tokens: int = 0
 
     def pad_for_fp8(self, pad_id: int) -> PackedBatch:
         """Align TE Linear rows, leaving attention boundaries and token counts intact."""
@@ -958,7 +959,9 @@ class SFTPackedBatcher:
         self,
         split: str,
         limit: int,
-    ) -> tuple[np.ndarray, np.ndarray]:
+        segment_limit: int,
+        source_limit: int,
+    ) -> tuple[np.ndarray, np.ndarray, int]:
         while True:
             pending = self.pending[split]
             if pending is None:
@@ -969,16 +972,22 @@ class SFTPackedBatcher:
             if len(document) - offset < 2:
                 self.pending[split] = None
                 continue
-            count = min(limit + 1, len(document) - offset)
-            piece = document[offset : offset + count]
-            piece_mask = mask[offset : offset + count]
-            next_offset = offset + len(piece) - 1
+            # Short dialogues split at a pack boundary fit in the next pack
+            # with their entire history. Only newly consumed targets are trained.
+            short_dialogue = len(document) - 1 <= segment_limit
+            start = 0 if short_dialogue and offset < limit else offset
+            next_offset = min(start + limit, offset + source_limit, len(document) - 1)
+            piece = document[start : next_offset + 1]
+            piece_mask = mask[start : next_offset + 1]
+            if start < offset:
+                piece_mask = piece_mask.copy()
+                piece_mask[: offset - start + 1] = False
             self.pending[split] = (
                 (document, mask, next_offset)
                 if next_offset < len(document) - 1
                 else None
             )
-            return piece, piece_mask
+            return piece, piece_mask, next_offset - offset
 
     def next_batch(
         self,
@@ -986,18 +995,24 @@ class SFTPackedBatcher:
         tokens_per_microbatch: int,
         max_seq_len: int,
         split: str = "train",
+        max_source_tokens: int | None = None,
     ) -> PackedBatch:
         budget = tokens_per_microbatch
+        segment_limit = min(max_seq_len, budget)
+        source_budget = budget if max_source_tokens is None else max_source_tokens
         inputs = np.full(budget, self.pad_id, dtype=np.int64)
         labels = np.full(budget, -100, dtype=np.int64)
         positions = np.zeros(budget, dtype=np.int64)
         supervised = np.zeros(budget, dtype=np.bool_)
         boundaries = [0]
         cursor = 0
+        source_tokens = 0
         largest = 0
-        while cursor < budget:
-            remaining = budget - cursor
-            piece, piece_mask = self._piece(split, min(max_seq_len, remaining))
+        while cursor < budget and source_tokens < source_budget:
+            piece, piece_mask, source_count = self._piece(
+                split, min(segment_limit, budget - cursor), segment_limit,
+                source_budget - source_tokens,
+            )
             length = len(piece) - 1
             if length <= 0:
                 continue
@@ -1008,6 +1023,7 @@ class SFTPackedBatcher:
             positions[cursor:end] = np.arange(length, dtype=np.int64)
             supervised[cursor:end] = next_token_mask
             cursor = end
+            source_tokens += source_count
             boundaries.append(cursor)
             largest = max(largest, length)
         return PackedBatch(
@@ -1018,6 +1034,7 @@ class SFTPackedBatcher:
             max_seqlen=largest,
             valid_len=cursor,
             loss_mask=torch.from_numpy(supervised).view(1, -1),
+            source_tokens=source_tokens,
         )
 
     def state_dict(self) -> dict[str, Any]:
