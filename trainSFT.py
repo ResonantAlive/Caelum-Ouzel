@@ -907,7 +907,7 @@ def main() -> None:
             )
 
         if not benchmark_steps and (
-            (step + 1) % save_interval == 0
+            (save_interval > 0 and (step + 1) % save_interval == 0)
             or step + 1 == final_step
             or packed_tokens_seen >= target_packed_tokens
         ):

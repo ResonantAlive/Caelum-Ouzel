@@ -123,3 +123,11 @@ def test_zero_spend_does_not_start_training(tmp_path):
             "--reserve-cny", "2", "--price-per-hour", "1",
             "--measured-tokens-per-second", "100",
         ], default_target=None)
+
+
+def test_save_interval_zero_only_saves_final_step(tmp_path):
+    config = train.load_yaml()
+    config["training"]["save_interval"] = 0
+    status, saves, _ = run_pretrain(tmp_path, [], config=config)
+    assert status == 0
+    assert [checkpoint["step"] for checkpoint in saves] == [2]

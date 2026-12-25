@@ -948,7 +948,10 @@ def main() -> None:
                 ),
             )
 
-        if (step + 1) % save_interval == 0 or step + 1 == max_steps:
+        if (
+            (save_interval > 0 and (step + 1) % save_interval == 0)
+            or step + 1 == max_steps
+        ):
             save_checkpoint(
                 out_dir,
                 model=raw_model,
