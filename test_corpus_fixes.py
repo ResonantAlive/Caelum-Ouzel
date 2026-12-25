@@ -1,0 +1,35 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from data import PretrainPackedBatcher
+from test_data_formats import _close_corpora, _write_corpus
+
+
+class CorpusTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.manifest = self.root / "manifest.yaml"
+        self.manifest.write_text(
+            "val_docs_per_corpus: 1\ncorpora:\n  - {name: base, path: base}\n",
+            encoding="utf-8",
+        )
+        _write_corpus(self.root, "base", [5] * 24)
+
+    def batcher(self, shuffle: int = 0) -> PretrainPackedBatcher:
+        batcher = PretrainPackedBatcher(
+            self.manifest, vocab_size=1000, pad_id=0, seed=7,
+            document_shuffle_buffer=shuffle,
+        )
+        self.addCleanup(_close_corpora, batcher.corpora)
+        return batcher
+
+    def test_manifest_rejects_alias_of_same_corpus(self) -> None:
+        with self.manifest.open("a", encoding="utf-8") as f:
+            f.write("  - {name: alias, path: ./base}\n")
+        with self.assertRaisesRegex(ValueError, "duplicate.*path"):
+            self.batcher()

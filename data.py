@@ -438,10 +438,11 @@ class PretrainPackedBatcher:
                 "pretrain corpus names must be unique; duplicates: "
                 + ", ".join(repr(name) for name in duplicate_names)
             )
+        paths = [(path.parent / entry["path"]).resolve() for entry in entries]
+        if len(set(paths)) != len(paths):
+            raise ValueError("duplicate pretraining corpus path in manifest")
         self.corpora: list[MemmapCorpus] = []
-        for index, entry in enumerate(entries):
-            raw_path = Path(entry["path"])
-            corpus_path = raw_path if raw_path.is_absolute() else path.parent / raw_path
+        for index, (entry, corpus_path) in enumerate(zip(entries, paths)):
             self.corpora.append(
                 MemmapCorpus(
                     str(entry.get("name", corpus_path.name)),
