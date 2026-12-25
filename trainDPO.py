@@ -941,7 +941,7 @@ def main() -> None:
                 fp8_enabled=False,
                 batch_size=reference_batch_size,
             )
-        if (step + 1) % log_interval == 0 or step + 1 == max_steps:
+        if did_eval or (step + 1) % log_interval == 0 or step + 1 == max_steps:
             logged_loss = loss_total.item()
             logged_val = None if not did_eval or math.isnan(last_val[0]) else last_val[0]
             dashboard.log(
@@ -953,6 +953,9 @@ def main() -> None:
                 ppl=math.exp(min(logged_loss, 20.0)),
                 val_ppl=None if logged_val is None else math.exp(min(logged_val, 20.0)),
                 reward_accuracy=reward_correct.item() / max(1, reward_count),
+                val_reward_accuracy=(
+                    last_val[1] if did_eval and math.isfinite(last_val[1]) else None
+                ),
             )
             progress.set_postfix(
                 loss=f"{loss_total.item():.4f}",

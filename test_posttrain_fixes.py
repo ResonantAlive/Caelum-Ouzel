@@ -58,3 +58,12 @@ def test_dpo_partial_microbatch_weights_each_pair_equally():
     scores, _ = run_dpo()
     # At zero margin each pair contributes -1/2 to the gradient, divided by 3.
     torch.testing.assert_close(scores, torch.full((3,), 1 / 6))
+
+
+def test_dpo_logs_validation_between_log_steps():
+    _, records = run_dpo(epochs=3, eval_interval=2)
+    assert [record["step"] for record in records] == [2, 3]
+    assert records[0]["val_loss"] == 0.75
+    assert records[0]["val_reward_accuracy"] == 0.25
+    assert records[1]["val_loss"] is None
+    assert records[1]["val_reward_accuracy"] is None
