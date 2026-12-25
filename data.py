@@ -807,16 +807,19 @@ class PretrainPackedBatcher:
 
 def _cache_key(files: list[Path], tokenizer: Tokenizer, suffix: str) -> str:
     digest = hashlib.sha256()
-    digest.update(b"sft-cache-v3\0")
+    digest.update(b"sft-cache-v4\0")
     # Vocabulary size alone aliases entirely different tokenizers. Hash the
     # serialized tokenizer, including merges, normalization and special-token
     # configuration.
     digest.update(tokenizer.to_str().encode("utf-8"))
     digest.update(suffix.encode())
     for path in files:
-        stat = path.stat()
         digest.update(str(path.resolve()).encode())
-        digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
+        content_digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                content_digest.update(chunk)
+        digest.update(content_digest.digest())
     return digest.hexdigest()[:20]
 
 
@@ -883,12 +886,14 @@ class SFTPackedBatcher:
         files = resolve_data_files(path)
         if not files:
             raise ValueError(f"no SFT JSONL files found at {path}")
-        cache_dir = project_path(".cache")
-        cache_dir.mkdir(exist_ok=True)
-        key = _cache_key(files, tokenizer, f"sft:{eos_id}:{max_records}")
-        cache_path = cache_dir / f"sft_{key}.pt"
+        cache_path = None
+        if use_cache:
+            cache_dir = project_path(".cache")
+            cache_dir.mkdir(exist_ok=True)
+            key = _cache_key(files, tokenizer, f"sft:{eos_id}:{max_records}")
+            cache_path = cache_dir / f"sft_{key}.pt"
         documents: list[tuple[np.ndarray, np.ndarray]]
-        if use_cache and cache_path.exists():
+        if cache_path is not None and cache_path.exists():
             documents = torch.load(cache_path, map_location="cpu", weights_only=False)
         else:
             documents = []
@@ -903,7 +908,7 @@ class SFTPackedBatcher:
                         break
                 if max_records is not None and read >= max_records:
                     break
-            if use_cache:
+            if cache_path is not None:
                 torch.save(documents, cache_path)
         if not documents:
             raise ValueError(f"no usable SFT examples found at {path}")

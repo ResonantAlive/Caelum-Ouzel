@@ -140,3 +140,23 @@ def test_sft_evaluation_with_no_supervision_reports_nan():
     assert math.isnan(result)
     model.assert_not_called()
     model.train.assert_called_once()
+
+
+def test_sft_cache_detects_same_size_source_edit_with_preserved_mtime(tmp_path):
+    import os
+
+    from data import SFTPackedBatcher
+
+    path = tmp_path / "data.jsonl"
+    path.write_text('{"prompt":"Q","response":"a"}\n', encoding="utf-8")
+    before = path.stat()
+    tokenizer = CharacterTokenizer()
+    tokenizer.to_str = lambda: "character tokenizer"
+    options = dict(pad_id=0, eos_id=1, val_records=0, max_records=None, seed=0)
+    with patch("data.project_path", return_value=tmp_path / "cache"):
+        first = SFTPackedBatcher(path, tokenizer, **options)
+        path.write_text('{"prompt":"Q","response":"b"}\n', encoding="utf-8")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        second = SFTPackedBatcher(path, tokenizer, **options)
+    assert first.train_docs[0][0][-2] == ord("a")
+    assert second.train_docs[0][0][-2] == ord("b")
