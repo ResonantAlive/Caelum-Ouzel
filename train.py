@@ -1225,30 +1225,22 @@ def main() -> None:
     progress = trange(start_step, final_step, desc="pretrain")
 
     for step in progress:
-        if stop["requested"]:
-            save_checkpoint(
-                output_dir,
-                model=raw_model,
-                optimizer=optimizer,
-                step=step,
-                tokens_seen=tokens_seen,
-                extra=checkpoint_extra(),
-                keep_last=keep_last,
-                scaler=scaler,
-            )
-            break
         elapsed_hours = (time.perf_counter() - wall_start) / 3600.0
-        if args.max_wall_hours is not None and elapsed_hours >= args.max_wall_hours:
-            save_checkpoint(
-                output_dir,
-                model=raw_model,
-                optimizer=optimizer,
-                step=step,
-                tokens_seen=tokens_seen,
-                extra=checkpoint_extra(),
-                keep_last=keep_last,
-                scaler=scaler,
-            )
+        wall_limit_reached = (
+            args.max_wall_hours is not None and elapsed_hours >= args.max_wall_hours
+        )
+        if stop["requested"] or wall_limit_reached:
+            if not benchmark_steps:
+                save_checkpoint(
+                    output_dir,
+                    model=raw_model,
+                    optimizer=optimizer,
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    extra=checkpoint_extra(),
+                    keep_last=keep_last,
+                    scaler=scaler,
+                )
             break
 
         current_seq = scheduled_value(

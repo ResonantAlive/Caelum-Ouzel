@@ -66,3 +66,11 @@ def test_nonfinite_pretrain_checkpoint_rewinds_unprefetched_sampler(tmp_path):
     assert sampler["source_prediction_tokens"] == {"fixture": 0}
     assert sampler["source_documents"] == {"fixture": 0}
     assert sampler["pending"]["train"] == {"fixture": None}
+
+
+def test_benchmark_wall_limit_never_saves_a_checkpoint(tmp_path):
+    status, saves, _ = run_pretrain(
+        tmp_path, ["--benchmark-steps", "2", "--max-wall-hours", "0"],
+    )
+    assert status == 0
+    assert not saves
