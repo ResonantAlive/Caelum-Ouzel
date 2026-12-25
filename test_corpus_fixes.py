@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ import build_pretrain_ids
 
 from data import PretrainPackedBatcher
 from test_data_formats import _close_corpora, _write_corpus
+from train import _initialize_pretrain_corpora
 from training_utils import iter_jsonl
 
 
@@ -123,3 +125,43 @@ class CorpusTests(unittest.TestCase):
         # Checkpoints written before dynamic identities remain loadable.
         state["corpus_entries"][-1].pop("build_identity")
         self.batcher().load_state_dict(state)
+
+
+    def test_startup_restores_checkpoint_order_before_new_discovery(self) -> None:
+        train, evaluation = self.batcher(), self.batcher()
+        options = {"pattern": "auto-*", "weight": 1.0, "val_docs": 3}
+        for name in ("auto-z", "auto-m"):
+            _write_corpus(self.root, name, [4, 7, 5, 9] * 10)
+            _initialize_pretrain_corpora(
+                train, evaluation, checkpoint_extra={}, discovery_root=self.root, **options
+            )
+            train.next_batch(tokens_per_microbatch=20, max_seq_len=8)
+            evaluation.next_batch(tokens_per_microbatch=20, max_seq_len=8, split="val")
+
+        checkpoint = copy.deepcopy({
+            "batcher": train.state_dict(), "eval_batcher": evaluation.state_dict()
+        })
+        new_path = _write_corpus(self.root, "auto-a", [2, 6, 7] * 12)
+        _initialize_pretrain_corpora(
+            train, evaluation, checkpoint_extra={}, discovery_root=self.root, **options
+        )
+        restored, restored_eval = self.batcher(), self.batcher()
+        _initialize_pretrain_corpora(
+            restored, restored_eval, checkpoint_extra=checkpoint,
+            discovery_root=self.root, **options,
+        )
+
+        for first, second, split in (
+            (train, restored, "train"), (evaluation, restored_eval, "val")
+        ):
+            self.assertEqual(
+                [Path(entry["path"]).name for entry in second.corpus_entries],
+                ["base", "auto-z", "auto-m", "auto-a"],
+            )
+            self.assertEqual(second._mix_prediction_tokens, first._mix_prediction_tokens)
+            new_name = next(corpus.name for corpus in second.corpora if corpus.path == new_path)
+            self.assertGreater(second._mix_prediction_tokens[split][new_name], 0)
+            expected = first.next_batch(tokens_per_microbatch=32, max_seq_len=8, split=split)
+            actual = second.next_batch(tokens_per_microbatch=32, max_seq_len=8, split=split)
+            self.assertEqual(actual.input_ids.tolist(), expected.input_ids.tolist())
+            self.assertEqual(actual.targets.tolist(), expected.targets.tolist())

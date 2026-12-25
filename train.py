@@ -480,6 +480,49 @@ def _discover_complete_corpus_entries(
     return entries
 
 
+def _initialize_pretrain_corpora(
+    batcher: PretrainPackedBatcher,
+    eval_batcher: PretrainPackedBatcher,
+    *,
+    checkpoint_extra: dict,
+    discovery_root: Path | None,
+    pattern: str,
+    weight: float,
+    val_docs: int,
+) -> None:
+    # Restore corpus order, split seeds, cursors and queue progress before
+    # considering any corpora that appeared while the trainer was offline.
+    for sampler, key in ((batcher, "batcher"), (eval_batcher, "eval_batcher")):
+        if checkpoint_extra.get(key) is not None:
+            sampler.load_state_dict(checkpoint_extra[key])
+
+    if discovery_root is None:
+        return
+    added: list[dict] = []
+    for entry in _discover_complete_corpus_entries(
+        discovery_root,
+        pattern=pattern,
+        known_paths=batcher.corpus_paths,
+        weight=weight,
+        val_docs=val_docs,
+    ):
+        try:
+            new_entries = batcher.add_corpora([entry])
+            eval_batcher.add_corpora(new_entries)
+            added.extend(new_entries)
+        except (OSError, ValueError) as exc:
+            print(
+                f"corpus discovery skipped incomplete/invalid {entry['path']}: {exc}",
+                flush=True,
+            )
+    if added:
+        print(
+            "corpus discovery: added at startup "
+            + ", ".join(entry["name"] for entry in added),
+            flush=True,
+        )
+
+
 def _training_flops(model_config, batch: PackedBatch) -> float:
     """Causal-training FLOP estimate using the actual packed segment lengths.
 
@@ -790,28 +833,59 @@ def main() -> None:
         shard_cache=shard_cache,
         document_shuffle_buffer=document_shuffle_buffer,
     )
-    initially_discovered: list[dict] = []
-    if corpus_refresh_interval > 0:
-        for entry in _discover_complete_corpus_entries(
-            corpus_discovery_root,
-            pattern=corpus_discovery_pattern,
-            known_paths=batcher.corpus_paths,
-            weight=corpus_discovery_weight,
-            val_docs=corpus_discovery_val_docs,
-        ):
-            try:
-                initially_discovered.extend(batcher.add_corpora([entry]))
-            except (OSError, ValueError) as exc:
-                print(
-                    f"corpus discovery skipped incomplete/invalid {entry['path']}: {exc}",
-                    flush=True,
+    # Validation owns an independent sampler. Sharing the training sampler with
+    # the asynchronous prefetch thread would race and could corrupt one-pass state.
+    eval_batcher = PretrainPackedBatcher(
+        manifest_path,
+        vocab_size=tokenizer.get_vocab_size(),
+        tokenizer_sha256=tokenizer_sha256,
+        pad_id=pad_id,
+        seed=seed + 1,
+        split_seed=seed,
+        shard_cache=shard_cache,
+    )
+    optimizer = model.configure_optimizers(
+        weight_decay=float(train_cfg.get("weight_decay", 0.1)),
+        learning_rate=float(train_cfg.get("learning_rate", 3e-4)),
+        betas=tuple(float(value) for value in train_cfg.get("betas", (0.9, 0.95))),
+        eps=float(train_cfg.get("eps", 1e-8)),
+        fused=device.type == "cuda",
+    )
+    scaler = build_grad_scaler(device, config)
+    start_step = 0
+    tokens_seen = 0
+    extra: dict = {}
+    saved_identity = None
+    if args.resume:
+        start_step, tokens_seen, extra = load_checkpoint(
+            args.resume,
+            model=model,
+            optimizer=optimizer,
+            scaler=scaler,
+        )
+        saved_identity = extra.get("run_identity")
+        optimizer_to_device(optimizer, device)
+        if args.reset_pretrain_data_state:
+            if not args.allow_resume_mismatch:
+                raise ValueError(
+                    "--reset-pretrain-data-state requires "
+                    "--allow-resume-mismatch because it intentionally starts "
+                    "a new corpus stream"
                 )
-        if initially_discovered:
             print(
-                "corpus discovery: added at startup "
-                + ", ".join(entry["name"] for entry in initially_discovered),
+                "resume: preserved model/optimizer/token progress but reset "
+                "pretraining train/validation sampler state",
                 flush=True,
             )
+    _initialize_pretrain_corpora(
+        batcher,
+        eval_batcher,
+        checkpoint_extra={} if args.reset_pretrain_data_state else extra,
+        discovery_root=corpus_discovery_root if corpus_refresh_interval > 0 else None,
+        pattern=corpus_discovery_pattern,
+        weight=corpus_discovery_weight,
+        val_docs=corpus_discovery_val_docs,
+    )
     if args.one_epoch:
         if args.target_tokens is not None or any(
             value is not None
@@ -825,7 +899,17 @@ def main() -> None:
                 "--one-epoch cannot be combined with --target-tokens or "
                 "token-budget arguments; use --max-wall-hours as a runtime cap"
             )
-        max_steps = batcher.total_train_tokens // tokens_per_step
+        # A continuing one-epoch run retains the original step budget even
+        # if new corpora completed after that budget was computed.
+        saved_target = None
+        if isinstance(saved_identity, dict) and not args.reset_pretrain_data_state:
+            details = saved_identity.get("details")
+            if isinstance(details, dict):
+                saved_target = details.get("target_tokens")
+        epoch_tokens = (
+            saved_target if isinstance(saved_target, int) else batcher.total_train_tokens
+        )
+        max_steps = epoch_tokens // tokens_per_step
         if max_steps < 1:
             raise ValueError(
                 f"the one-pass training split has only "
@@ -833,7 +917,7 @@ def main() -> None:
                 f"{tokens_per_step:,}-token optimizer step"
             )
         target_tokens = max_steps * tokens_per_step
-        dropped_epoch_tail = batcher.total_train_tokens - target_tokens
+        dropped_epoch_tail = epoch_tokens - target_tokens
         if dropped_epoch_tail:
             print(
                 f"one-epoch mode leaves {dropped_epoch_tail:,} trailing tokens "
@@ -858,21 +942,6 @@ def main() -> None:
         )
         max_steps = max(1, math.ceil(target_tokens / tokens_per_step))
     required_packed_tokens = target_tokens
-    # Validation owns an independent sampler. Sharing the training sampler with
-    # the asynchronous prefetch thread would race and could corrupt one-pass state.
-    eval_batcher = PretrainPackedBatcher(
-        manifest_path,
-        vocab_size=tokenizer.get_vocab_size(),
-        tokenizer_sha256=tokenizer_sha256,
-        pad_id=pad_id,
-        seed=seed + 1,
-        split_seed=seed,
-        shard_cache=shard_cache,
-    )
-    if initially_discovered:
-        # The evaluation sampler owns independent cursors, but must see the
-        # same fixed corpus set as the training sampler from the first eval.
-        eval_batcher.add_corpora(initially_discovered)
     print(
         "dataset RAM cache: "
         f"{shard_cache.preloaded_bytes / (1 << 30):.2f}/"
@@ -881,13 +950,6 @@ def main() -> None:
         f"{shard_cache.mmap_shards} mmap"
     )
 
-    optimizer = model.configure_optimizers(
-        weight_decay=float(train_cfg.get("weight_decay", 0.1)),
-        learning_rate=float(train_cfg.get("learning_rate", 3e-4)),
-        betas=tuple(float(value) for value in train_cfg.get("betas", (0.9, 0.95))),
-        eps=float(train_cfg.get("eps", 1e-8)),
-        fused=device.type == "cuda",
-    )
     run_identity = _identity(
         {
             "kind": "pretrain",
@@ -919,17 +981,7 @@ def main() -> None:
             },
         }
     )
-    scaler = build_grad_scaler(device, config)
-    start_step = 0
-    tokens_seen = 0
     if args.resume:
-        start_step, tokens_seen, extra = load_checkpoint(
-            args.resume,
-            model=model,
-            optimizer=optimizer,
-            scaler=scaler,
-        )
-        saved_identity = extra.get("run_identity")
         if (
             not isinstance(saved_identity, dict)
             or saved_identity.get("sha256") != run_identity["sha256"]
@@ -944,24 +996,6 @@ def main() -> None:
                 f"saved={saved}, current={run_identity['sha256']}; "
                 "pass --allow-resume-mismatch only if this is intentional"
             )
-        optimizer_to_device(optimizer, device)
-        if args.reset_pretrain_data_state:
-            if not args.allow_resume_mismatch:
-                raise ValueError(
-                    "--reset-pretrain-data-state requires "
-                    "--allow-resume-mismatch because it intentionally starts "
-                    "a new corpus stream"
-                )
-            print(
-                "resume: preserved model/optimizer/token progress but reset "
-                "pretraining train/validation sampler state",
-                flush=True,
-            )
-        else:
-            if extra.get("batcher") is not None:
-                batcher.load_state_dict(extra["batcher"])
-            if extra.get("eval_batcher") is not None:
-                eval_batcher.load_state_dict(extra["eval_batcher"])
 
     # ``target_tokens`` is global token progress, while a changed-manifest
     # continuation consumes only the remaining portion from its fresh corpus.
