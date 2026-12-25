@@ -855,7 +855,7 @@ def main() -> None:
             ),
         )
         max_steps = max(1, math.ceil(target_tokens / tokens_per_step))
-    required_packed_tokens = max_steps * tokens_per_step
+    required_packed_tokens = target_tokens
     # Validation owns an independent sampler. Sharing the training sampler with
     # the asynchronous prefetch thread would race and could corrupt one-pass state.
     eval_batcher = PretrainPackedBatcher(
@@ -1280,6 +1280,14 @@ def main() -> None:
                 prefetcher.close()
                 batcher.load_state_dict(committed)
                 prefetcher = start_prefetcher(current_seq)
+        planned_step_tokens = min(tokens_per_step, target_tokens - tokens_seen)
+        if prefetcher is not None and planned_step_tokens < tokens_per_step:
+            # Its queue contains full-size batches. Repack the exact budget tail
+            # from the last consumed cursor.
+            committed = prefetcher.state_dict()
+            prefetcher.close()
+            prefetcher = None
+            batcher.load_state_dict(committed)
         learning_rate = cosine_lr(
             tokens_seen,
             target_tokens,
@@ -1308,12 +1316,15 @@ def main() -> None:
 
         step_batcher_state = committed_batcher_state()
         for micro_step in range(grad_accum):
+            batch_tokens = min(tokens_per_microbatch, planned_step_tokens - step_tokens)
+            if batch_tokens <= 0:
+                break
             try:
                 cpu_batch = (
                     prefetcher.next()
                     if prefetcher is not None
                     else batcher.next_batch(
-                        tokens_per_microbatch=tokens_per_microbatch,
+                        tokens_per_microbatch=batch_tokens,
                         max_seq_len=current_seq,
                     )
                 )
@@ -1337,7 +1348,7 @@ def main() -> None:
                     is_first_microbatch=(micro_step == 0),
                     collect_router_metrics=False,
                 )
-                scaled_loss = output.loss / grad_accum
+                scaled_loss = output.loss * (batch.valid_len / planned_step_tokens)
             scaler.scale(scaled_loss).backward()
             loss_sum += scaled_loss.detach()
             step_tokens += batch.valid_len

@@ -96,3 +96,15 @@ def test_pretrain_rejects_invalid_batch_and_context_sizes(tmp_path):
             directory.mkdir()
             with pytest.raises(ValueError, match="must be positive"):
                 run_pretrain(directory, [option, value])
+
+
+def test_pretrain_respects_token_budget_below_full_accumulation(tmp_path):
+    status, saves, _ = run_pretrain(
+        tmp_path, ["--no-corpus-refresh", "--target-tokens", "17", "--grad-accum", "4"],
+        lengths=(9, 9, 2),
+    )
+    assert status == 0
+    checkpoint, = saves
+    assert checkpoint["step"] == 1
+    assert checkpoint["tokens_seen"] == 17
+    assert checkpoint["extra"]["batcher"]["source_prediction_tokens"] == {"fixture": 17}
