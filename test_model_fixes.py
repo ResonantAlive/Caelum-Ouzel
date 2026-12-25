@@ -66,6 +66,26 @@ class CrossEntropyBackendTests(unittest.TestCase):
         dense.loss.backward()
 
 
+class RouterPrecisionTests(unittest.TestCase):
+    def test_config_controls_gemm_when_model_weights_use_another_dtype(self):
+        for precision, model_dtype, gemm_dtype in (
+            ("float32", torch.bfloat16, torch.float32),
+            ("bfloat16", torch.float64, torch.bfloat16),
+        ):
+            with self.subTest(precision=precision):
+                model = tiny_model(router_gemm_precision=precision).to(model_dtype)
+                moe = model.blocks[0].moe
+                x = torch.randn(1, 3, model.config.n_embd, dtype=model_dtype)
+                with patch("model.F.linear", wraps=torch.nn.functional.linear) as linear:
+                    _, aux, z, _ = moe(x)
+                (router_call,) = [call for call in linear.call_args_list
+                                  if call.args[1].shape == moe.router.weight.shape]
+                self.assertEqual([operand.dtype for operand in router_call.args[:2]],
+                                 [gemm_dtype] * 2)
+                self.assertEqual(aux.dtype, torch.float32)
+                self.assertEqual(z.dtype, torch.float32)
+
+
 class DPOAlignmentTests(unittest.TestCase):
     def test_equal_length_pair_aligns_flattened_rows_for_fp8(self):
         from trainDPO import collate

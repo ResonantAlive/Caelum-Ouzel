@@ -719,33 +719,20 @@ class SparseMoE(nn.Module):
             }
             return output, zero, zero, metrics
 
-        if self.config.router_gemm_precision == "float32":
-            # Autocast would otherwise turn this Linear back into BF16 even
-            # after valid_x.float(). Disable it explicitly for a true FP32 A/B
-            # baseline and avoid a redundant BF16->FP32->BF16 conversion.
-            with torch.autocast(device_type=valid_x.device.type, enabled=False):
-                router_input = valid_x.float()
-                if self.training and self.config.router_jitter > 0:
-                    jitter = self.config.router_jitter
-                    router_input = router_input * torch.empty_like(
-                        router_input
-                    ).uniform_(1.0 - jitter, 1.0 + jitter)
-                logits = self.router(router_input)
-        else:
-            router_input = valid_x
+        router_dtype = (
+            torch.float32 if self.config.router_gemm_precision == "float32"
+            else torch.bfloat16
+        )
+        # Cast both operands explicitly so enclosing autocast and model-wide
+        # dtype conversions cannot change the configured router GEMM precision.
+        with torch.autocast(device_type=valid_x.device.type, enabled=False):
+            router_input = valid_x.to(router_dtype)
             if self.training and self.config.router_jitter > 0:
                 jitter = self.config.router_jitter
                 router_input = router_input * torch.empty_like(
                     router_input
                 ).uniform_(1.0 - jitter, 1.0 + jitter)
-            # Run only the tiny router GEMM in BF16/Tensor Cores, then keep
-            # softmax, z-loss and statistics in FP32.
-            with torch.autocast(
-                device_type=valid_x.device.type,
-                dtype=torch.bfloat16,
-                enabled=valid_x.device.type in {"cuda", "cpu"},
-            ):
-                logits = self.router(router_input).float()
+            logits = F.linear(router_input, self.router.weight.to(router_dtype)).float()
         probabilities = torch.softmax(logits, dim=-1)
         expert_index = probabilities.argmax(dim=-1)
         expert_counts = torch.bincount(expert_index, minlength=self.config.n_expert)
