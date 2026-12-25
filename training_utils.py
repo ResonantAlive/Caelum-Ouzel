@@ -682,34 +682,35 @@ def _refresh_last_link(step_path: Path) -> None:
     os.replace(temporary, last)
 
 
-def _prune_checkpoints(directory: Path, keep_last: int) -> None:
-    if keep_last <= 0:
-        return
+def _prune_checkpoints(
+    directory: Path, keep_last: int, *, protected: Path | None = None
+) -> None:
     numbered: list[tuple[int, Path]] = []
     for path in directory.glob("step_*.pt"):
         try:
             numbered.append((int(path.stem.split("_", 1)[1]), path))
         except (IndexError, ValueError):
             continue
-    numbered.sort()
-    for _, path in numbered[:-keep_last]:
-        path.unlink(missing_ok=True)
+    numbered.sort(reverse=True)
+    keep = {protected} if any(path == protected for _, path in numbered) else set()
+    for _, path in numbered:
+        if len(keep) >= keep_last:
+            break
+        keep.add(path)
+    for _, path in numbered:
+        if path not in keep:
+            path.unlink(missing_ok=True)
 
 
 def _reserve_checkpoint_slot(directory: Path, keep_last: int) -> None:
-    """Free one numbered checkpoint slot before an atomic save when needed.
-
-    ``atomic_torch_save`` first writes a complete temporary file, so pruning only
-    afterwards requires space for *keep_last + 1* full checkpoints.  On a
-    capacity-constrained trainer that can make an otherwise valid rotating
-    ``keep_last`` policy fail before it reaches its post-save prune.  Keeping
-    the newest ``keep_last - 1`` old files reserves room for the incoming one.
-    """
-    if keep_last > 1:
-        _prune_checkpoints(directory, keep_last - 1)
+    """Make room for an atomic save while keeping last.pt readable."""
+    if keep_last <= 0:
         return
-    for path in directory.glob("step_*.pt"):
-        path.unlink(missing_ok=True)
+    last = directory / "last.pt"
+    # A hard link or a copy survives pruning. A symlink needs its numbered file
+    # until the replacement checkpoint has been written and published.
+    protected = last.resolve() if last.is_symlink() else None
+    _prune_checkpoints(directory, keep_last - 1, protected=protected)
 
 
 def _optimizer_parameter_names(
@@ -849,7 +850,8 @@ def save_checkpoint(
         _reserve_checkpoint_slot(directory, keep_last)
     atomic_torch_save(payload, path)
     _refresh_last_link(path)
-    _prune_checkpoints(directory, keep_last)
+    if keep_last > 0:
+        _prune_checkpoints(directory, keep_last, protected=path)
     return path
 
 
