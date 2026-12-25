@@ -669,6 +669,8 @@ class PretrainPackedBatcher:
         split: str = "train",
     ) -> PackedBatch:
         budget = int(tokens_per_microbatch)
+        if budget <= 0 or max_seq_len <= 0:
+            raise ValueError("tokens_per_microbatch and max_seq_len must be positive")
         input_ids = np.full(budget, self.pad_id, dtype=np.int64)
         targets = np.full(budget, -100, dtype=np.int64)
         positions = np.zeros(budget, dtype=np.int64)

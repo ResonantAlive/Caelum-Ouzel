@@ -85,3 +85,14 @@ def test_exhausted_pretrain_saves_with_incomplete_step_rewound(tmp_path):
     assert checkpoint["step"] == 1
     assert checkpoint["tokens_seen"] == 16
     assert checkpoint["extra"]["batcher"]["source_prediction_tokens"] == {"fixture": 16}
+
+
+def test_pretrain_rejects_invalid_batch_and_context_sizes(tmp_path):
+    import pytest
+
+    for index, option in enumerate(("--grad-accum", "--tokens-per-microbatch", "--max-seq-len")):
+        for value in ("-1", "0"):
+            directory = tmp_path / f"{index}-{value}"
+            directory.mkdir()
+            with pytest.raises(ValueError, match="must be positive"):
+                run_pretrain(directory, [option, value])

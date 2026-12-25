@@ -664,6 +664,12 @@ def main() -> None:
             )
         )
     )
+    if (
+        args.tokens_per_microbatch == 0
+        or args.grad_accum == 0
+        or min(tokens_per_microbatch, grad_accum) <= 0
+    ):
+        raise ValueError("tokens-per-microbatch and grad-accum must be positive")
     tokens_per_step = tokens_per_microbatch * grad_accum
     sequence_schedule = (
         []
@@ -678,6 +684,14 @@ def main() -> None:
             else train_cfg.get("max_seq_len", 2048)
         )
     )
+
+    if args.max_seq_len == 0:
+        raise ValueError("max-seq-len must be positive")
+    effective_seq_len = default_max_seq_len
+    for stage in sequence_schedule or [{}]:
+        effective_seq_len = int(stage.get("max_seq_len", effective_seq_len))
+        if not 1 <= effective_seq_len <= model.config.block_size:
+            raise ValueError("max-seq-len must be positive and at most model.block_size")
 
     dataset_ram_gib = (
         float(args.dataset_ram_gib)
