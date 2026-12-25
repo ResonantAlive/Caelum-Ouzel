@@ -1,0 +1,14 @@
+.cache/
+.venv/
+.venv312/
+.venv-te216/
+__pycache__/
+*.pyc
+.tmp-*/
+benchmark_pro6000.json
+All-checkpoints/
+smoke/encoded/
+smoke/tokenizer.json
+server-results/
+dataset/*
+!dataset/*.example.yaml

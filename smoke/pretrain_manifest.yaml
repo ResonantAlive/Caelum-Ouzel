@@ -1,0 +1,5 @@
+val_docs_per_corpus: 0
+corpora:
+  - name: smoke
+    path: encoded
+    weight: 1.0

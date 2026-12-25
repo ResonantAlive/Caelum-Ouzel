@@ -166,7 +166,7 @@ Start with a smoke run before a paid GPU run.
       --output smoke/encoded \
       --fresh --workers 2
 
-    python train.py --smoke --no-fp8 --no-te
+    python train.py --smoke --no-fp8 --no-te --no-corpus-refresh
 
 Example CUDA launch using the balanced profile:
 使用 balanced profile 的 CUDA 启动示例：
