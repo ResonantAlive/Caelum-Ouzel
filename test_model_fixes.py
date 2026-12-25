@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,7 +12,7 @@ import torch
 
 from data import PackedBatch
 from model import GPT, ModelConfig
-from training_utils import preallocate_cudagraph_grads
+from training_utils import load_model_weights, preallocate_cudagraph_grads
 
 
 def tiny_model(**overrides):
@@ -107,6 +109,40 @@ class StableGradientTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incompatible with native MoE"):
             preallocate_cudagraph_grads(model)
         self.assertTrue(all(p.grad is None for p in model.parameters()))
+
+
+class InitializationTests(unittest.TestCase):
+    def test_validates_checkpoint_provenance_and_accepts_runtime_changes(self):
+        source = tiny_model()
+        target = tiny_model(block_size=64, gradient_checkpointing=True)
+        different_rope = tiny_model(rope_theta=100.0)
+        metadata = (
+            {"run_identity": {"details": {"tokenizer_sha256": "expected"}}},
+            {"dpo_run_identity": {"tokenizer": {"sha256": "expected"}}},
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "init.pt"
+            for extra in metadata:
+                torch.save({"model": source.state_dict(),
+                            "model_config": source.config.to_dict(), "extra": extra}, path)
+                load_model_weights(target, path, tokenizer_sha256="expected")
+                with self.assertRaisesRegex(ValueError, "tokenizer SHA-256 mismatch"):
+                    load_model_weights(target, path, tokenizer_sha256="wrong")
+                with self.assertRaisesRegex(ValueError, "model config mismatch: rope_theta"):
+                    load_model_weights(different_rope, path, tokenizer_sha256="expected")
+
+    def test_raw_weights_warn_and_cannot_silently_overwrite_tied_weight(self):
+        model = tiny_model()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.pt"
+            state = model.state_dict()
+            torch.save(state, path)
+            with self.assertWarnsRegex(UserWarning, "lacks this metadata"):
+                load_model_weights(model, path, tokenizer_sha256="expected")
+            state["lm_head.weight"] = state["lm_head.weight"] + 1
+            torch.save(state, path)
+            with self.assertRaisesRegex(ValueError, "different embedding and LM head"):
+                load_model_weights(model, path, tokenizer_sha256="expected")
 
 
 class DPOAlignmentTests(unittest.TestCase):

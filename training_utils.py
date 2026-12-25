@@ -7,6 +7,7 @@ import os
 import random
 import sys
 import tempfile
+import warnings
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Iterable
@@ -901,9 +902,48 @@ def load_model_weights(
     path: str | os.PathLike,
     *,
     strict: bool = True,
+    tokenizer_sha256: str | None = None,
 ) -> None:
     checkpoint = torch.load(project_path(path), map_location="cpu", weights_only=False)
     state = checkpoint.get("model", checkpoint)
+    # These fields define how saved weights are interpreted. Context limits,
+    # training coefficients, and execution backends may change between stages.
+    semantic_fields = (
+        "vocab_size", "n_layer", "n_head", "n_kv_head", "n_embd", "n_expert",
+        "expert_hidden_size", "shared_expert_hidden_size", "top_k", "bias",
+        "norm_eps", "rope_theta", "tie_weights",
+    )
+    saved_config = checkpoint.get("model_config", {})
+    mismatches = [
+        field for field in semantic_fields
+        if field in saved_config and saved_config[field] != getattr(model.config, field)
+    ]
+    if mismatches:
+        raise ValueError(f"{path}: initialization model config mismatch: {', '.join(mismatches)}")
+
+    extra = checkpoint.get("extra", {})
+    run_details = extra.get("run_identity", {}).get("details", {})
+    saved_tokenizer = run_details.get("tokenizer_sha256") or (
+        extra.get("dpo_run_identity", {}).get("tokenizer", {}).get("sha256")
+    )
+    if tokenizer_sha256 is not None and saved_tokenizer and saved_tokenizer != tokenizer_sha256:
+        raise ValueError(f"{path}: initialization tokenizer SHA-256 mismatch")
+
+    if model.config.tie_weights and {"token_embedding.weight", "lm_head.weight"} <= state.keys():
+        if not torch.equal(state["token_embedding.weight"], state["lm_head.weight"]):
+            raise ValueError(f"{path}: cannot load different embedding and LM head weights into a tied model")
+
+    missing = []
+    if not all(field in saved_config for field in semantic_fields):
+        missing.append("model configuration")
+    if tokenizer_sha256 is not None and not saved_tokenizer:
+        missing.append("tokenizer SHA-256")
+    if missing:
+        warnings.warn(
+            f"{path}: cannot verify initialization compatibility for {' and '.join(missing)}; "
+            "checkpoint lacks this metadata",
+            stacklevel=2,
+        )
     load_state_dict_compatible(model, state, strict=strict)
 
 

@@ -612,7 +612,7 @@ def main() -> None:
     ).to(device)
     raw_model = model
     if args.init is not None:
-        load_model_weights(raw_model, args.init, strict=True)
+        load_model_weights(raw_model, args.init, tokenizer_sha256=tokenizer_sha256)
         print(
             f"initialized model weights only from {args.init}; "
             "optimizer, RNG and sampler state are fresh",

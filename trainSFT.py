@@ -424,7 +424,7 @@ def main() -> None:
     )
     init_path = args.init or default_init
     if not args.resume:
-        load_model_weights(model, init_path)
+        load_model_weights(model, init_path, tokenizer_sha256=tokenizer_sha256)
 
     optimizer = model.configure_optimizers(
         weight_decay=float(section.get("weight_decay", 0.05)),

@@ -664,7 +664,7 @@ def main() -> None:
 
     # This load establishes both the fixed reference and the fresh policy. On
     # resume, the policy checkpoint is restored only after reference caching.
-    load_model_weights(model, init_path)
+    load_model_weights(model, init_path, tokenizer_sha256=run_identity["tokenizer"]["sha256"])
 
     common_key = {
         "schema": 2,
@@ -724,7 +724,7 @@ def main() -> None:
     # Reference evaluation (especially FP8/TE) may mutate amax history and
     # module extra state. Restore the exact SFT state so cache hit and cache
     # miss start policy optimization from identical parameters and TE state.
-    load_model_weights(model, init_path)
+    load_model_weights(model, init_path, tokenizer_sha256=run_identity["tokenizer"]["sha256"])
 
     optimizer = model.configure_optimizers(
         weight_decay=float(section.get("weight_decay", 0.0)),
