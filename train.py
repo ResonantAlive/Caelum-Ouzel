@@ -1095,7 +1095,7 @@ def main() -> None:
         return (
             prefetcher.state_dict()
             if prefetcher is not None
-            else batcher.state_dict()
+            else _snapshot_batcher_state(batcher)
         )
 
     def checkpoint_extra() -> dict:
