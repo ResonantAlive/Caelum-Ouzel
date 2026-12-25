@@ -1051,7 +1051,11 @@ class DPODataset(Dataset):
                 if prompt is not None and chosen is not None and rejected is not None:
                     chosen_encoded = self._encode(prompt, chosen)
                     rejected_encoded = self._encode(prompt, rejected)
-                    if chosen_encoded is not None and rejected_encoded is not None:
+                    if (
+                        chosen_encoded is not None
+                        and rejected_encoded is not None
+                        and chosen_encoded != rejected_encoded
+                    ):
                         self.examples.append((chosen_encoded, rejected_encoded))
                 read += 1
                 if max_records is not None and read >= max_records:

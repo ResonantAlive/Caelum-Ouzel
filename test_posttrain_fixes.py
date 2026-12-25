@@ -76,3 +76,28 @@ def test_dpo_does_not_report_pair_loss_as_token_perplexity():
         assert record["val_loss"] > 0
         assert record.get("ppl") is None
         assert record.get("val_ppl") is None
+
+
+class CharacterTokenizer:
+    def encode(self, text):
+        return SimpleNamespace(ids=list(map(ord, text)))
+
+
+def test_dpo_discards_pairs_with_an_identical_truncated_response():
+    from training_utils import format_prompt
+
+    records = [
+        {"prompt": "Q", "chosen": "ab0", "rejected": "ab1"},
+        {"prompt": "Q", "chosen": "ab0", "rejected": "ac1"},
+    ]
+    with patch("data.resolve_data_files", return_value=[Path("dummy")]), patch(
+        "data.iter_jsonl", return_value=records
+    ):
+        dataset = trainDPO.DPODataset(
+            "dummy", CharacterTokenizer(), max_seq_len=len(format_prompt("Q")) + 1,
+            max_records=None,
+        )
+    assert len(dataset) == 1
+    chosen, rejected = dataset[0]
+    assert chosen[1][-1] == ord("b")
+    assert rejected[1][-1] == ord("c")
