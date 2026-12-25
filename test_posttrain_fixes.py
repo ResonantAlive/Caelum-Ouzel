@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+import trainDPO
+
+
+def run_dpo(*, epochs=1, eval_interval=0):
+    """Exercise the real accumulation, optimizer and logging loop without disk I/O."""
+    section = dict(
+        epochs=epochs, batch_size=2, gradient_accumulation_steps=2,
+        eval_interval=eval_interval, log_interval=10, beta=1.0, learning_rate=1.0,
+    )
+    config = {"dpo": section, "project": {}, "runtime": {"loss_dashboard": False}}
+    dataset = trainDPO.DPODataset.__new__(trainDPO.DPODataset)
+    dataset.examples = [(([i], [1]), ([i], [0])) for i in range(3)]
+    dataset.split_off_val = Mock(return_value=None)
+    policy = torch.nn.Module()
+    policy.scores = torch.nn.Parameter(torch.zeros(3))
+    policy.config = SimpleNamespace(
+        router_jitter=0.0, router_aux_loss_coef=0.0, router_z_loss_coef=0.0
+    )
+    policy.configure_optimizers = lambda **kw: torch.optim.SGD(
+        policy.parameters(), lr=kw["learning_rate"]
+    )
+
+    def forward_logps(model, inputs, labels, *args, **kwargs):
+        scores = model.scores[inputs[:, 0]] * labels[:, 0]
+        return scores, SimpleNamespace(router_aux_loss=0.0, router_z_loss=0.0)
+
+    dashboard = Mock()
+    with ExitStack() as stack:
+        stack.enter_context(patch("sys.argv", ["trainDPO.py", "--init", __file__]))
+        stack.enter_context(patch.object(trainDPO, "forward_logps", forward_logps))
+        for name, result in {
+            "configure_console": None, "configure_runtime": None,
+            "set_seed": None, "load_yaml": config, "get_device": torch.device("cpu"),
+            "load_tokenizer": None, "token_id": 0, "DPODataset": dataset,
+            "build_model": policy, "reference_execution_identity": {},
+            "tokenizer_identity": {"size": 0, "sha256": "fixture"}, "checkpoint_identity": {},
+            "pin_reference_checkpoint": {"path": __file__, "size": 0, "sha256": ""},
+            "load_model_weights": None, "load_or_build_reference_cache": torch.zeros(3, 2),
+            "TrainingDashboard": dashboard, "save_checkpoint": None,
+            "evaluate": (0.75, 0.25),
+        }.items():
+            stack.enter_context(patch.object(trainDPO, name, return_value=result))
+        stack.enter_context(patch.object(trainDPO.signal, "signal"))
+        trainDPO.main()
+    return policy.scores.detach(), [call.kwargs for call in dashboard.log.call_args_list]
+
+
+def test_dpo_partial_microbatch_weights_each_pair_equally():
+    scores, _ = run_dpo()
+    # At zero margin each pair contributes -1/2 to the gradient, divided by 3.
+    torch.testing.assert_close(scores, torch.full((3,), 1 / 6))

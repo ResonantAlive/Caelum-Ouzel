@@ -839,8 +839,17 @@ def main() -> None:
         reward_correct = torch.zeros((), device=device, dtype=torch.int64)
         reward_count = 0
         examples_seen = 0
+        step_indices = order[sample_cursor : sample_cursor + this_accum * batch_size]
+        # DPO averages pairs, while the router averages non-padding tokens.
+        # Both denominators must include the exact size of the final microbatch.
+        step_tokens = sum(
+            len(inputs) for index in step_indices for inputs, _ in dataset[index]
+        )
         for micro_step in range(this_accum):
             indices = order[sample_cursor : sample_cursor + batch_size]
+            micro_tokens = sum(
+                len(inputs) for index in indices for inputs, _ in dataset[index]
+            )
             sample_cursor += len(indices)
             inputs, labels, mask, full_attention, supervised_tokens, padded_cu, padded_max = collate(
                 dataset, indices, pad_id, device
@@ -866,7 +875,10 @@ def main() -> None:
                 raw_model.config.router_aux_loss_coef * output.router_aux_loss
                 + raw_model.config.router_z_loss_coef * output.router_z_loss
             )
-            loss = (dpo_loss + router_loss) / this_accum
+            loss = (
+                dpo_loss * (len(indices) / len(step_indices))
+                + router_loss * (micro_tokens / step_tokens)
+            )
             scaler.scale(loss).backward()
             loss_total += loss.detach()
             reward_correct += (logits > 0).sum()
