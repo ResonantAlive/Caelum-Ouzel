@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from tokenizers import Tokenizer, models
+from tokenizers import Tokenizer, models, pre_tokenizers
 
 from data import DPODataset, MemmapCorpus, PretrainPackedBatcher, _cache_key
 from training_utils import (
@@ -117,9 +117,11 @@ class MessageFormatTests(unittest.TestCase):
             )
 
     def test_dpo_drops_examples_with_no_response_inside_window(self) -> None:
-        tokenizer = Tokenizer.from_file(
-            str(Path(__file__).with_name("tokenizer") / "tokenizer.json")
-        )
+        tokenizer = Tokenizer(models.WordLevel(
+            {"<unk>": 0, "short": 1, "response": 2}, unk_token="<unk>"
+        ))
+        tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+        tokenizer.add_special_tokens(["<|user|>", "<|assistant|>", "<|eos|>"])
         dataset = DPODataset.__new__(DPODataset)
         dataset.tokenizer = tokenizer
         dataset.max_seq_len = 16

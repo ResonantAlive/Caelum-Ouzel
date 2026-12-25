@@ -7,11 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tokenizers import Tokenizer, models, pre_tokenizers
+
 from data import MemmapCorpus
 
 
 PROJECT = Path(__file__).resolve().parent
-TOKENIZER = PROJECT / "smoke" / "tokenizer.json"
 
 
 class PretrainDataIntegrityTest(unittest.TestCase):
@@ -22,6 +23,14 @@ class PretrainDataIntegrityTest(unittest.TestCase):
         self.output = self.root / "encoded"
         self.source.mkdir()
         self.output.mkdir()
+        tokenizer = Tokenizer(models.WordLevel(
+            {"<unk>": 0, "alpha": 1, "beta": 2, "document": 3}, unk_token="<unk>"
+        ))
+        tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+        tokenizer.add_special_tokens(["<|eos|>"])
+        self.tokenizer_path = self.root / "tokenizer.json"
+        tokenizer.save(str(self.tokenizer_path))
+        self.vocab_size = tokenizer.get_vocab_size()
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -37,7 +46,7 @@ class PretrainDataIntegrityTest(unittest.TestCase):
             sys.executable,
             str(PROJECT / "build_pretrain_ids.py"),
             "--tokenizer",
-            str(TOKENIZER),
+            str(self.tokenizer_path),
             "--input",
             str(self.source),
             "--output",
@@ -82,11 +91,12 @@ class PretrainDataIntegrityTest(unittest.TestCase):
             "test",
             self.output,
             1.0,
-            vocab_size=366,
+            vocab_size=self.vocab_size,
             val_docs=0,
             seed=1,
         )
         self.assertEqual(corpus.n_docs, 1)
+        del corpus  # Release memory maps before Windows temporary directory cleanup.
 
         metadata_path = self.output / "corpus.json"
         original = metadata_path.read_text(encoding="utf-8")
@@ -96,7 +106,7 @@ class PretrainDataIntegrityTest(unittest.TestCase):
                 "test",
                 self.output,
                 1.0,
-                vocab_size=366,
+                vocab_size=self.vocab_size,
                 val_docs=0,
                 seed=1,
             )
@@ -109,7 +119,7 @@ class PretrainDataIntegrityTest(unittest.TestCase):
                 "test",
                 self.output,
                 1.0,
-                vocab_size=366,
+                vocab_size=self.vocab_size,
                 val_docs=0,
                 seed=1,
             )
@@ -121,7 +131,7 @@ class PretrainDataIntegrityTest(unittest.TestCase):
                 "test",
                 self.output,
                 1.0,
-                vocab_size=366,
+                vocab_size=self.vocab_size,
                 val_docs=0,
                 seed=1,
             )
