@@ -5,7 +5,10 @@ import hashlib
 import json
 import math
 import os
+import queue
 import signal
+import threading
+import time
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -14,7 +17,7 @@ import torch
 from tqdm import trange
 
 from data import PackedBatch, SFTPackedBatcher
-from model import flash_attention_backend
+from model import estimate_parameter_count, flash_attention_backend
 from training_utils import (
     DEFAULT_CONFIG,
     build_grad_scaler,
@@ -56,6 +59,40 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-fp8", action="store_true")
     parser.add_argument("--no-te", action="store_true")
     parser.add_argument("--max-records", type=int)
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="force torch.compile regardless of the YAML default",
+    )
+    parser.add_argument(
+        "--no-compile",
+        action="store_true",
+        help="disable torch.compile regardless of the YAML default",
+    )
+    parser.add_argument("--compile-mode", type=str, default=None)
+    parser.add_argument(
+        "--compile-capture-scalar-outputs",
+        action="store_true",
+        help="experimental: capture supported GPU scalar outputs in Dynamo",
+    )
+    parser.add_argument(
+        "--compile-cudagraph-stable-grads",
+        action="store_true",
+        help="experimental: retain gradient buffers for CUDA Graph replay",
+    )
+    parser.add_argument("--no-prefetch", action="store_true")
+    parser.add_argument("--prefetch-depth", type=int, default=None)
+    parser.add_argument("--tokens-per-microbatch", type=int, default=None)
+    parser.add_argument("--grad-accum", type=int, default=None)
+    parser.add_argument("--max-seq-len", type=int, default=None)
+    parser.add_argument("--log-interval", type=int, default=None)
+    parser.add_argument("--keep-last-checkpoints", type=int, default=None)
+    parser.add_argument(
+        "--benchmark-steps",
+        type=int,
+        default=0,
+        help="run N optimizer steps without eval/checkpoint writes, then exit",
+    )
     parser.add_argument(
         "--allow-resume-mismatch",
         action="store_true",
@@ -118,6 +155,110 @@ def _snapshot_batcher_state(batcher: SFTPackedBatcher) -> dict:
         # the dict itself is mutated as the packer advances.
         "pending": dict(state["pending"]),
     }
+
+
+class AsyncSFTPackedPrefetcher:
+    """Prepare and pin full SFT microbatches while the GPU trains.
+
+    Checkpoints use committed_state rather than the packer's live state:
+    queued batches have advanced the producer but have not yet been consumed
+    by the training loop. This preserves exact token-level resume semantics.
+    """
+
+    def __init__(
+        self,
+        batcher: SFTPackedBatcher,
+        *,
+        tokens_per_microbatch: int,
+        max_seq_len: int,
+        depth: int,
+        pin_memory: bool,
+    ) -> None:
+        self.batcher = batcher
+        self.tokens_per_microbatch = int(tokens_per_microbatch)
+        self.max_seq_len = int(max_seq_len)
+        self.pin_memory = bool(pin_memory)
+        self.stop_event = threading.Event()
+        self.items: queue.Queue[tuple[PackedBatch, dict] | None] = queue.Queue(
+            maxsize=max(1, int(depth))
+        )
+        self.committed_state = _snapshot_batcher_state(batcher)
+        self.error: BaseException | None = None
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    def _worker(self) -> None:
+        try:
+            while not self.stop_event.is_set():
+                batch = self.batcher.next_batch(
+                    tokens_per_microbatch=self.tokens_per_microbatch,
+                    max_seq_len=self.max_seq_len,
+                )
+                state_after = _snapshot_batcher_state(self.batcher)
+                if self.pin_memory:
+                    for name in (
+                        "input_ids",
+                        "targets",
+                        "position_ids",
+                        "cu_seqlens",
+                        "loss_mask",
+                    ):
+                        setattr(batch, name, getattr(batch, name).pin_memory())
+                while not self.stop_event.is_set():
+                    try:
+                        self.items.put((batch, state_after), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            if not self.stop_event.is_set():
+                self.error = exc
+                while not self.stop_event.is_set():
+                    try:
+                        self.items.put(None, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+
+    def next(self) -> PackedBatch:
+        item = self.items.get()
+        if item is None:
+            raise self.error or RuntimeError("SFT prefetch worker stopped")
+        batch, state_after = item
+        self.committed_state = state_after
+        return batch
+
+    def state_dict(self) -> dict:
+        state = self.committed_state
+        return {**state, "pending": dict(state["pending"])}
+
+    def close(self) -> None:
+        """Discard unconsumed run-ahead batches without advancing checkpoints."""
+        self.stop_event.set()
+        while True:
+            try:
+                self.items.get_nowait()
+            except queue.Empty:
+                break
+        self.thread.join(timeout=30.0)
+        if self.thread.is_alive():
+            raise RuntimeError("SFT prefetch worker did not stop within 30 seconds")
+
+
+def _training_flops(model_config, batch: PackedBatch) -> float:
+    """Stable useful-model FLOP estimate for SFT throughput comparisons."""
+    counts = estimate_parameter_count(model_config)
+    linear = 6.0 * counts["active"] * batch.valid_len
+    lengths = batch.cu_seqlens[1:].to(torch.int64) - batch.cu_seqlens[:-1].to(
+        torch.int64
+    )
+    attention = (
+        6.0
+        * model_config.n_layer
+        * model_config.n_embd
+        * int(lengths.square().sum())
+    )
+    return linear + attention
 
 
 @torch.no_grad()
@@ -214,20 +355,22 @@ def main() -> None:
         seed=seed,
     )
     tokens_per_microbatch = (
-        int(smoke.get("tokens_per_microbatch", 64))
+        int(args.tokens_per_microbatch or smoke.get("tokens_per_microbatch", 64))
         if args.smoke
-        else int(section.get("tokens_per_microbatch", 8192))
+        else int(args.tokens_per_microbatch or section.get("tokens_per_microbatch", 8192))
     )
     grad_accum = (
-        int(smoke.get("gradient_accumulation_steps", 1))
+        int(args.grad_accum or smoke.get("gradient_accumulation_steps", 1))
         if args.smoke
-        else int(section.get("gradient_accumulation_steps", 8))
+        else int(args.grad_accum or section.get("gradient_accumulation_steps", 8))
     )
     max_seq_len = (
-        int(smoke.get("max_seq_len", 32))
+        int(args.max_seq_len or smoke.get("max_seq_len", 32))
         if args.smoke
-        else int(section.get("max_seq_len", 4096))
+        else int(args.max_seq_len or section.get("max_seq_len", 4096))
     )
+    if min(tokens_per_microbatch, grad_accum, max_seq_len) <= 0:
+        raise ValueError("tokens-per-microbatch, grad-accum and max-seq-len must be positive")
     epochs = 1 if args.smoke else int(section.get("epochs", 1))
     max_steps = max(
         1,
@@ -371,23 +514,61 @@ def main() -> None:
         raise SystemExit("packed CUDA SFT requires FlashAttention 2")
 
     compile_enabled = (
-        bool(
-            section.get(
-                "compile",
-                deep_get(config, "training", "compile", default=False),
+        (
+            bool(
+                section.get(
+                    "compile",
+                    deep_get(config, "training", "compile", default=False),
+                )
             )
+            or args.compile
         )
+        and not args.no_compile
         and not args.smoke
     )
+    compile_mode: str | None = None
     if compile_enabled:
+        capture_scalar_outputs = bool(
+            args.compile_capture_scalar_outputs
+            or section.get(
+                "compile_capture_scalar_outputs",
+                deep_get(
+                    config,
+                    "training",
+                    "compile_capture_scalar_outputs",
+                    default=False,
+                ),
+            )
+        )
+        if capture_scalar_outputs:
+            torch._dynamo.config.capture_scalar_outputs = True
+            print("torch.compile: capture_scalar_outputs=True", flush=True)
         compile_mode = str(
-            section.get(
+            args.compile_mode
+            or section.get(
                 "compile_mode",
                 deep_get(config, "training", "compile_mode", default="default"),
             )
         )
         print(f"compiling model with torch.compile(mode={compile_mode!r})", flush=True)
         model = torch.compile(raw_model, mode=compile_mode)
+
+    cudagraph_stable_grads = bool(args.compile_cudagraph_stable_grads)
+    if cudagraph_stable_grads:
+        if not compile_enabled:
+            raise ValueError("--compile-cudagraph-stable-grads requires --compile")
+        if compile_mode and "no-cudagraphs" in compile_mode:
+            raise ValueError(
+                "--compile-cudagraph-stable-grads requires a CUDA-Graph-capable "
+                "compile mode"
+            )
+        for parameter in raw_model.parameters():
+            if parameter.requires_grad:
+                parameter.grad = torch.zeros_like(
+                    parameter,
+                    memory_format=torch.preserve_format,
+                )
+        print("torch.compile: CUDA-Graph stable grad buffers preallocated", flush=True)
 
     out_dir = args.out_dir or (
         Path(smoke.get("sft_out_dir", "All-checkpoints/smoke/sft"))
@@ -400,18 +581,56 @@ def main() -> None:
     log_interval = max(
         1,
         int(
-            section.get(
+            args.log_interval
+            if args.log_interval is not None
+            else section.get(
                 "log_interval",
                 deep_get(config, "training", "log_interval", default=1),
             )
         ),
     )
-    keep_last = int(deep_get(config, "training", "keep_last_checkpoints", default=2))
+    keep_last = int(
+        args.keep_last_checkpoints
+        if args.keep_last_checkpoints is not None
+        else deep_get(config, "training", "keep_last_checkpoints", default=2)
+    )
     dashboard = TrainingDashboard(
         out_dir,
         enabled=bool(deep_get(config, "runtime", "loss_dashboard", default=True)) and not args.smoke,
         port=int(deep_get(config, "runtime", "loss_dashboard_port", default=6006)),
     )
+    if keep_last < 1:
+        raise ValueError("keep-last-checkpoints must be at least one")
+    use_prefetch = device.type == "cuda" and not args.no_prefetch and not args.smoke
+    prefetch_depth = max(
+        1,
+        int(
+            args.prefetch_depth
+            if args.prefetch_depth is not None
+            else deep_get(config, "runtime", "prefetch_batches", default=3)
+        ),
+    )
+
+    def start_prefetcher() -> AsyncSFTPackedPrefetcher | None:
+        if not use_prefetch:
+            return None
+        return AsyncSFTPackedPrefetcher(
+            batcher,
+            tokens_per_microbatch=tokens_per_microbatch,
+            max_seq_len=max_seq_len,
+            depth=prefetch_depth,
+            pin_memory=bool(deep_get(config, "runtime", "pin_memory", default=True)),
+        )
+
+    prefetcher = start_prefetcher()
+
+    def committed_batcher_state() -> dict:
+        return (
+            prefetcher.state_dict()
+            if prefetcher is not None
+            else _snapshot_batcher_state(batcher)
+        )
+
     stop = {"requested": False}
 
     def request_stop(signum, frame) -> None:
@@ -426,17 +645,32 @@ def main() -> None:
 
     print(
         f"SFT records={len(batcher.train_docs):,} tokens={batcher.total_tokens:,} "
-        f"steps={max_steps:,} fp8={fp8_enabled} flash={flash_attention_backend()}",
+        f"steps={max_steps:,} fp8={fp8_enabled} flash={flash_attention_backend()} "
+        f"compile={compile_enabled} prefetch={prefetcher is not None}",
         flush=True,
     )
     model.train()
-    progress = trange(start_step, max_steps, desc="sft")
+    benchmark_steps = max(0, int(args.benchmark_steps))
+    final_step = (
+        min(max_steps, start_step + benchmark_steps)
+        if benchmark_steps
+        else max_steps
+    )
+    if benchmark_steps:
+        print(
+            f"benchmark mode: {final_step - start_step} optimizer steps; "
+            "evaluation and checkpoint writes are disabled",
+            flush=True,
+        )
+    progress = trange(start_step, final_step, desc="sft")
     last_val = float("nan")
     target_packed_tokens = batcher.total_tokens * epochs
+    wall_start = time.perf_counter()
+    session_start_packed_tokens = packed_tokens_seen
 
     def checkpoint_extra() -> dict:
         return {
-            "batcher": batcher.state_dict(),
+            "batcher": committed_batcher_state(),
             "eval_batcher": eval_batcher.state_dict(),
             "packed_tokens_seen": packed_tokens_seen,
             "init_checkpoint": str(init_path),
@@ -445,20 +679,30 @@ def main() -> None:
 
     for step in progress:
         if stop["requested"]:
-            save_checkpoint(
-                out_dir,
-                model=raw_model,
-                optimizer=optimizer,
-                step=step,
-                tokens_seen=tokens_seen,
-                extra=checkpoint_extra(),
-                keep_last=keep_last,
-                scaler=scaler,
-            )
+            if not benchmark_steps:
+                save_checkpoint(
+                    out_dir,
+                    model=raw_model,
+                    optimizer=optimizer,
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    extra=checkpoint_extra(),
+                    keep_last=keep_last,
+                    scaler=scaler,
+                )
             break
         remaining_packed = target_packed_tokens - packed_tokens_seen
         if remaining_packed <= 0:
             break
+        full_step = remaining_packed >= tokens_per_microbatch * grad_accum
+        if prefetcher is not None and not full_step:
+            # A partial final step cannot consume fixed-size prefetched items.
+            # Rewind only the producer's unconsumed run-ahead, then pack the
+            # epoch tail synchronously with its exact token count.
+            committed = prefetcher.state_dict()
+            prefetcher.close()
+            prefetcher = None
+            batcher.load_state_dict(committed)
         lr = cosine_lr(
             step,
             max_steps,
@@ -468,26 +712,49 @@ def main() -> None:
         )
         for group in optimizer.param_groups:
             group["lr"] = lr
-        optimizer.zero_grad(set_to_none=True)
-        step_batcher_state = _snapshot_batcher_state(batcher)
+        optimizer.zero_grad(set_to_none=not cudagraph_stable_grads)
+        step_batcher_state = committed_batcher_state()
         step_tokens_seen = tokens_seen
         step_packed_tokens_seen = packed_tokens_seen
         loss_total = torch.zeros((), device=device)
         supervised = 0
+        step_flops = 0.0
         cpu_batches: list[PackedBatch] = []
         microbatch_supervised: list[int] = []
+        microbatch_packed: list[int] = []
+        should_log = (
+            (step + 1) % log_interval == 0
+            or step + 1 == final_step
+            or (
+                not benchmark_steps
+                and eval_interval
+                and (step + 1) % eval_interval == 0
+            )
+        )
+        if device.type == "cuda" and should_log:
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
+        elif device.type != "cuda" and should_log:
+            cpu_step_start = time.perf_counter()
         for _ in range(grad_accum):
             microbatch_tokens = min(tokens_per_microbatch, remaining_packed)
             if microbatch_tokens <= 0:
                 break
-            cpu_batch = batcher.next_batch(
-                tokens_per_microbatch=microbatch_tokens,
-                max_seq_len=max_seq_len,
+            cpu_batch = (
+                prefetcher.next()
+                if prefetcher is not None
+                else batcher.next_batch(
+                    tokens_per_microbatch=microbatch_tokens,
+                    max_seq_len=max_seq_len,
+                )
             )
             batch_supervised = int(cpu_batch.loss_mask.sum())
             cpu_batches.append(cpu_batch)
             microbatch_supervised.append(batch_supervised)
+            microbatch_packed.append(cpu_batch.valid_len)
             supervised += batch_supervised
+            step_flops += _training_flops(raw_model.config, cpu_batch)
             packed_tokens_seen += cpu_batch.valid_len
             remaining_packed -= cpu_batch.valid_len
 
@@ -499,10 +766,10 @@ def main() -> None:
         supervised_denominator = max(1, supervised)
         packed_denominator = max(
             1,
-            sum(cpu_batch.valid_len for cpu_batch in cpu_batches),
+            sum(microbatch_packed),
         )
-        for micro_step, (cpu_batch, batch_supervised) in enumerate(
-            zip(cpu_batches, microbatch_supervised)
+        for micro_step, (cpu_batch, batch_supervised, packed_count) in enumerate(
+            zip(cpu_batches, microbatch_supervised, microbatch_packed)
         ):
             batch = to_device(cpu_batch, device)
             with precision_context(device, config, fp8_enabled=fp8_enabled):
@@ -517,9 +784,10 @@ def main() -> None:
                     return_logits=False,
                     sparse_loss=True,
                     is_first_microbatch=(micro_step == 0),
+                    collect_router_metrics=False,
                 )
                 supervised_weight = batch_supervised / supervised_denominator
-                packed_weight = batch.valid_len / packed_denominator
+                packed_weight = packed_count / packed_denominator
                 loss = (
                     output.lm_loss * supervised_weight
                     + raw_model.config.router_aux_loss_coef
@@ -537,8 +805,11 @@ def main() -> None:
         )
         finite = bool(torch.isfinite(grad_norm))
         if not finite:
-            optimizer.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=not cudagraph_stable_grads)
             scaler.update()
+            if prefetcher is not None:
+                prefetcher.close()
+                prefetcher = None
             batcher.load_state_dict(step_batcher_state)
             tokens_seen = step_tokens_seen
             packed_tokens_seen = step_packed_tokens_seen
@@ -570,7 +841,19 @@ def main() -> None:
         scaler.step(optimizer)
         scaler.update()
         tokens_seen += supervised
-        did_eval = bool(eval_interval and (step + 1) % eval_interval == 0)
+        step_packed_tokens = sum(microbatch_packed)
+        if device.type == "cuda" and should_log:
+            end_event.record()
+            end_event.synchronize()
+            step_seconds = start_event.elapsed_time(end_event) / 1000.0
+        elif device.type != "cuda" and should_log:
+            step_seconds = time.perf_counter() - cpu_step_start
+
+        did_eval = bool(
+            not benchmark_steps
+            and eval_interval
+            and (step + 1) % eval_interval == 0
+        )
         if did_eval:
             last_val = evaluate(
                 model,
@@ -583,14 +866,15 @@ def main() -> None:
                 # Keep validation from changing the training FP8 amax history.
                 fp8_enabled=False,
             )
-        if (
-            (step + 1) % log_interval == 0
-            or step + 1 == max_steps
-            or packed_tokens_seen >= target_packed_tokens
-            or (eval_interval and (step + 1) % eval_interval == 0)
-        ):
+        if should_log:
             logged_loss = float(loss_total)
             logged_val = None if not did_eval or math.isnan(last_val) else last_val
+            compute_tokens_per_second = step_packed_tokens / max(step_seconds, 1e-9)
+            useful_tflops = step_flops / max(step_seconds, 1e-9) / 1e12
+            end_to_end_tokens_per_second = (
+                (packed_tokens_seen - session_start_packed_tokens)
+                / max(time.perf_counter() - wall_start, 1e-9)
+            )
             dashboard.log(
                 stage="sft",
                 step=step + 1,
@@ -599,14 +883,32 @@ def main() -> None:
                 val_loss=logged_val,
                 ppl=math.exp(min(logged_loss, 20.0)),
                 val_ppl=None if logged_val is None else math.exp(min(logged_val, 20.0)),
+                grad_norm=float(grad_norm),
+                compute_tokens_per_second=compute_tokens_per_second,
+                end_to_end_tokens_per_second=end_to_end_tokens_per_second,
+                useful_model_tflops=useful_tflops,
+                mfu_numerator_tflops=useful_tflops,
+                # Hybrid FP8/BF16 SFT has no truthful single peak denominator;
+                # measure HFU with Nsight rather than inventing a percentage.
+                hfu_percent=None,
             )
             progress.set_postfix(
-                loss=f"{float(loss_total):.4f}",
+                loss=f"{logged_loss:.4f}",
+                grad=f"{float(grad_norm):.3f}",
+                tok_s=(
+                    f"{compute_tokens_per_second / 1000:.1f}k/"
+                    f"{end_to_end_tokens_per_second / 1000:.1f}k-e2e"
+                ),
+                tflops=f"{useful_tflops:.0f}",
                 supervised=supervised,
                 val="n/a" if math.isnan(last_val) else f"{last_val:.4f}",
             )
 
-        if (step + 1) % save_interval == 0 or step + 1 == max_steps:
+        if not benchmark_steps and (
+            (step + 1) % save_interval == 0
+            or step + 1 == final_step
+            or packed_tokens_seen >= target_packed_tokens
+        ):
             save_checkpoint(
                 out_dir,
                 model=raw_model,
@@ -618,6 +920,8 @@ def main() -> None:
                 scaler=scaler,
             )
 
+    if prefetcher is not None:
+        prefetcher.close()
     dashboard.close()
 
 if __name__ == "__main__":
