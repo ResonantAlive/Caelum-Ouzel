@@ -50,13 +50,13 @@ def main() -> None:
             injected.extend((option, value))
 
     # CPT normally makes exactly one pass over the curated manifest.  An
-    # explicit token/wall-clock/budget argument always wins over this default.
+    # Explicit token or monetary budgets take precedence. A wall-clock cap
+    # can be applied to either training mode.
     finite_budget = any(
         _has_option(original, option)
         for option in (
             "--one-epoch",
             "--target-tokens",
-            "--max-wall-hours",
             "--budget-cny",
         )
     )

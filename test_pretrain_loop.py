@@ -131,3 +131,18 @@ def test_save_interval_zero_only_saves_final_step(tmp_path):
     status, saves, _ = run_pretrain(tmp_path, [], config=config)
     assert status == 0
     assert [checkpoint["step"] for checkpoint in saves] == [2]
+
+
+def test_cpt_wall_limit_preserves_one_pass_default():
+    import trainCPT
+
+    args = [
+        "trainCPT.py", "--manifest", "manifest.yaml", "--init", "base.pt",
+        "--max-wall-hours", "1",
+    ]
+    with patch.object(sys, "argv", args), patch.object(train, "main") as main:
+        received = []
+        main.side_effect = lambda: received.extend(sys.argv)
+        trainCPT.main()
+    assert "--one-epoch" in received
+    assert received[received.index("--max-wall-hours") + 1] == "1"
