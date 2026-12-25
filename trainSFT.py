@@ -815,6 +815,12 @@ def main() -> None:
             batcher.load_state_dict(step_batcher_state)
             tokens_seen = step_tokens_seen
             packed_tokens_seen = step_packed_tokens_seen
+            if benchmark_steps:
+                print(
+                    "Non-finite gradient stopped the SFT benchmark before checkpointing.",
+                    flush=True,
+                )
+                break
             emergency_extra = checkpoint_extra()
             emergency_extra["emergency"] = {
                 "reason": "nonfinite_grad_norm",
