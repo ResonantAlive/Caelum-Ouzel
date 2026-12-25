@@ -751,7 +751,7 @@ class PretrainPackedBatcher:
         if state.get("val_rng_state") is not None:
             self.val_rng.setstate(state["val_rng_state"])
         saved_buffer_size = int(state.get("document_shuffle_buffer", 0))
-        if saved_buffer_size not in {0, self.document_shuffle_buffer}:
+        if saved_buffer_size != self.document_shuffle_buffer:
             raise ValueError(
                 "pretraining document shuffle buffer differs from checkpoint: "
                 f"checkpoint={saved_buffer_size}, current={self.document_shuffle_buffer}"

@@ -33,3 +33,10 @@ class CorpusTests(unittest.TestCase):
             f.write("  - {name: alias, path: ./base}\n")
         with self.assertRaisesRegex(ValueError, "duplicate.*path"):
             self.batcher()
+
+    def test_shuffle_disabled_checkpoint_cannot_enable_shuffling(self) -> None:
+        first = self.batcher()
+        first.next_batch(tokens_per_microbatch=12, max_seq_len=8)
+        state = first.state_dict()
+        with self.assertRaisesRegex(ValueError, "shuffle buffer"):
+            self.batcher(shuffle=8).load_state_dict(state)
