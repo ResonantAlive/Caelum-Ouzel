@@ -1224,6 +1224,7 @@ def main() -> None:
     )
     progress = trange(start_step, final_step, desc="pretrain")
 
+    stopped_for_data = False
     for step in progress:
         elapsed_hours = (time.perf_counter() - wall_start) / 3600.0
         wall_limit_reached = (
@@ -1293,14 +1294,18 @@ def main() -> None:
 
         step_batcher_state = committed_batcher_state()
         for micro_step in range(grad_accum):
-            cpu_batch = (
-                prefetcher.next()
-                if prefetcher is not None
-                else batcher.next_batch(
-                    tokens_per_microbatch=tokens_per_microbatch,
-                    max_seq_len=current_seq,
+            try:
+                cpu_batch = (
+                    prefetcher.next()
+                    if prefetcher is not None
+                    else batcher.next_batch(
+                        tokens_per_microbatch=tokens_per_microbatch,
+                        max_seq_len=current_seq,
+                    )
                 )
-            )
+            except StopIteration:
+                stopped_for_data = True
+                break
             step_flops += _training_flops(raw_model.config, cpu_batch)
             batch = _batch_to_device(cpu_batch, device)
             with precision_context(device, config, fp8_enabled=fp8_enabled):
@@ -1320,6 +1325,26 @@ def main() -> None:
             scaler.scale(scaled_loss).backward()
             loss_sum += scaled_loss.detach()
             step_tokens += batch.valid_len
+
+        if stopped_for_data:
+            optimizer.zero_grad(set_to_none=not cudagraph_stable_grads)
+            if prefetcher is not None:
+                prefetcher.close()
+                prefetcher = None
+            batcher.load_state_dict(step_batcher_state)
+            if not benchmark_steps:
+                path = save_checkpoint(
+                    output_dir,
+                    model=raw_model,
+                    optimizer=optimizer,
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    extra=checkpoint_extra(),
+                    keep_last=keep_last,
+                    scaler=scaler,
+                )
+                print(f"Saved completed pretraining steps to {path}", flush=True)
+            break
 
         scaler.unscale_(optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(
@@ -1474,6 +1499,11 @@ def main() -> None:
     if prefetcher is not None:
         prefetcher.close()
     dashboard.close()
+    if stopped_for_data:
+        raise SystemExit(
+            "Training data ran out before the token target. "
+            "The incomplete optimizer step was discarded."
+        )
 
 
 if __name__ == "__main__":

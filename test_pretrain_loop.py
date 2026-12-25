@@ -74,3 +74,14 @@ def test_benchmark_wall_limit_never_saves_a_checkpoint(tmp_path):
     )
     assert status == 0
     assert not saves
+
+
+def test_exhausted_pretrain_saves_with_incomplete_step_rewound(tmp_path):
+    status, saves, _ = run_pretrain(
+        tmp_path, ["--grad-accum", "2", "--target-tokens", "48"], lengths=(9,) * 3,
+    )
+    assert "Training data ran out" in status
+    checkpoint, = saves
+    assert checkpoint["step"] == 1
+    assert checkpoint["tokens_seen"] == 16
+    assert checkpoint["extra"]["batcher"]["source_prediction_tokens"] == {"fixture": 16}
