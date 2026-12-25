@@ -666,18 +666,6 @@ def main() -> None:
     # resume, the policy checkpoint is restored only after reference caching.
     load_model_weights(model, init_path, tokenizer_sha256=run_identity["tokenizer"]["sha256"])
 
-    common_key = {
-        "schema": 2,
-        "reference": {
-            "size": reference_identity["size"],
-            "sha256": reference_identity["sha256"],
-        },
-        "tokenizer": run_identity["tokenizer"],
-        "execution": execution_identity,
-        "max_seq_len": max_seq_len,
-        "train_examples": len(dataset),
-        "val_examples": 0 if val_dataset is None else len(val_dataset),
-    }
     # Reference/eval are inference-only and should amortize Python, H2D and
     # launch overhead over several preference pairs. It is independently
     # configurable because their peak memory differs from backward.
@@ -685,6 +673,20 @@ def main() -> None:
         1,
         int(section.get("reference_batch_size", section.get("batch_size", 1))),
     )
+    common_key = {
+        "schema": 3,
+        "reference": {
+            "size": reference_identity["size"],
+            "sha256": reference_identity["sha256"],
+        },
+        "tokenizer": run_identity["tokenizer"],
+        "execution": execution_identity,
+        "reference_batch_size": reference_batch_size,
+        "tf32": bool(deep_get(config, "precision", "tf32", default=True)),
+        "max_seq_len": max_seq_len,
+        "train_examples": len(dataset),
+        "val_examples": 0 if val_dataset is None else len(val_dataset),
+    }
     train_reference = load_or_build_reference_cache(
         model,
         dataset,

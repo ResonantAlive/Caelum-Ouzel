@@ -10,13 +10,17 @@ import torch
 import trainDPO
 
 
-def run_dpo(*, epochs=1, eval_interval=0):
+def run_dpo(*, epochs=1, eval_interval=0, reference_batch_size=2, tf32=True):
     """Exercise the real accumulation, optimizer and logging loop without disk I/O."""
     section = dict(
         epochs=epochs, batch_size=2, gradient_accumulation_steps=2,
         eval_interval=eval_interval, log_interval=10, beta=1.0, learning_rate=1.0,
     )
-    config = {"dpo": section, "project": {}, "runtime": {"loss_dashboard": False}}
+    section["reference_batch_size"] = reference_batch_size
+    config = {
+        "dpo": section, "project": {}, "runtime": {"loss_dashboard": False},
+        "precision": {"tf32": tf32},
+    }
     dataset = trainDPO.DPODataset.__new__(trainDPO.DPODataset)
     dataset.examples = [(([i], [1]), ([i], [0])) for i in range(3)]
     dataset.split_off_val = Mock(return_value=None)
@@ -51,17 +55,18 @@ def run_dpo(*, epochs=1, eval_interval=0):
             stack.enter_context(patch.object(trainDPO, name, return_value=result))
         stack.enter_context(patch.object(trainDPO.signal, "signal"))
         trainDPO.main()
-    return policy.scores.detach(), [call.kwargs for call in dashboard.log.call_args_list]
+        cache_key = trainDPO.load_or_build_reference_cache.call_args.kwargs["cache_key"]
+    return policy.scores.detach(), [call.kwargs for call in dashboard.log.call_args_list], cache_key
 
 
 def test_dpo_partial_microbatch_weights_each_pair_equally():
-    scores, _ = run_dpo()
+    scores, _, _ = run_dpo()
     # At zero margin each pair contributes -1/2 to the gradient, divided by 3.
     torch.testing.assert_close(scores, torch.full((3,), 1 / 6))
 
 
 def test_dpo_logs_validation_between_log_steps():
-    _, records = run_dpo(epochs=3, eval_interval=2)
+    _, records, _ = run_dpo(epochs=3, eval_interval=2)
     assert [record["step"] for record in records] == [2, 3]
     assert records[0]["val_loss"] == 0.75
     assert records[0]["val_reward_accuracy"] == 0.25
@@ -70,7 +75,7 @@ def test_dpo_logs_validation_between_log_steps():
 
 
 def test_dpo_does_not_report_pair_loss_as_token_perplexity():
-    _, records = run_dpo(epochs=2, eval_interval=1)
+    _, records, _ = run_dpo(epochs=2, eval_interval=1)
     for record in records:
         assert record["loss"] > 0
         assert record["val_loss"] > 0
@@ -196,3 +201,11 @@ def test_sft_replays_split_dialogue_context_and_counts_source_targets_once(tmp_p
     resumed = batcher.next_batch(**pack, max_source_tokens=2)
     torch.testing.assert_close(resumed.targets, second.targets)
     assert resumed.source_tokens == second.source_tokens
+
+
+def test_dpo_cache_key_changes_with_reference_batching_and_tf32():
+    _, _, original = run_dpo(reference_batch_size=2, tf32=True)
+    _, _, batch_changed = run_dpo(reference_batch_size=4, tf32=True)
+    _, _, tf32_changed = run_dpo(reference_batch_size=2, tf32=False)
+    assert original != batch_changed
+    assert original != tf32_changed
