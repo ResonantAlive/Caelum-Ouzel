@@ -64,6 +64,13 @@ def _record_ids(record: dict[str, Any]) -> list[int] | None:
 
 
 def _iter_jsonl_task(task: Task):
+    if task.encoding.startswith(("utf-16", "utf-32")):
+        with open(task.path, "r", encoding=task.encoding) as handle:
+            for line in handle:
+                if line.strip():
+                    yield json.loads(line)
+        return
+
     with open(task.path, "rb") as handle:
         if task.start > 0:
             handle.seek(task.start - 1)
@@ -80,7 +87,7 @@ def _iter_jsonl_task(task: Task):
             line = line.strip()
             if not line:
                 continue
-            yield json.loads(line.decode(task.encoding, errors="replace"))
+            yield json.loads(line.decode(task.encoding))
 
 
 def _iter_parquet_task(task: Task):
@@ -279,11 +286,10 @@ def _build_tasks(files: list[Path], chunk_bytes: int) -> list[Task]:
             )
         size = path.stat().st_size
         encoding = detect_text_encoding(path)
-        # Arbitrary byte offsets are only safe for single-byte/UTF-8 encodings.
-        # UTF-16/32 corpora stay as one task rather than splitting code units.
+        # UTF-16/32 corpora need text-mode line boundaries across code units.
         ranges = (
             [(0, size)]
-            if encoding.lower().replace("_", "-").startswith(("utf-16", "utf-32"))
+            if encoding.startswith(("utf-16", "utf-32"))
             else [
                 (start, min(size, start + chunk_bytes))
                 for start in range(0, size, chunk_bytes)

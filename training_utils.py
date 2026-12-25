@@ -141,16 +141,41 @@ def set_seed(seed: int) -> None:
 
 
 def detect_text_encoding(path: str | os.PathLike) -> str:
-    with open(project_path(path), "rb") as handle:
-        sample = handle.read(65536)
-    for encoding in ("utf-8-sig", "utf-8", "gb18030"):
-        decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
-        try:
-            decoder.decode(sample, final=False)
+    resolved = project_path(path)
+    with open(resolved, "rb") as handle:
+        prefix = handle.read(4)
+        for boms, encoding in (
+            ((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE), "utf-32"),
+            ((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE), "utf-16"),
+            ((codecs.BOM_UTF8,), "utf-8-sig"),
+        ):
+            if prefix.startswith(boms):
+                return encoding
+
+        # JSONL starts with an ASCII character, including on a blank line.
+        if len(prefix) == 4:
+            if prefix[0] in range(1, 128) and prefix[1:] == bytes(3):
+                return "utf-32-le"
+            if prefix[:3] == bytes(3) and prefix[3] in range(1, 128):
+                return "utf-32-be"
+            if prefix[0] in range(1, 128) and prefix[1] == 0:
+                return "utf-16-le"
+            if prefix[0] == 0 and prefix[1] in range(1, 128):
+                return "utf-16-be"
+
+        # An ASCII prefix is valid in both UTF-8 and GB18030. Validate through
+        # EOF before choosing the encoding so later records decode losslessly.
+        for encoding in ("utf-8-sig", "gb18030"):
+            handle.seek(0)
+            decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+            try:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    decoder.decode(chunk)
+                decoder.decode(b"", final=True)
+            except UnicodeDecodeError:
+                continue
             return encoding
-        except UnicodeDecodeError:
-            continue
-    return "utf-8"
+    raise ValueError(f"cannot decode {resolved} as UTF-8 or GB18030")
 
 
 def iter_jsonl(
@@ -160,7 +185,7 @@ def iter_jsonl(
     resolved = project_path(path)
     encoding = detect_text_encoding(resolved)
     count = 0
-    with open(resolved, "r", encoding=encoding, errors="replace") as handle:
+    with open(resolved, "r", encoding=encoding) as handle:
         for line_number, line in enumerate(handle, start=1):
             line = line.strip()
             if not line:

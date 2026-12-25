@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from argparse import Namespace
@@ -10,6 +11,7 @@ import build_pretrain_ids
 
 from data import PretrainPackedBatcher
 from test_data_formats import _close_corpora, _write_corpus
+from training_utils import iter_jsonl
 
 
 class CorpusTests(unittest.TestCase):
@@ -87,3 +89,19 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual(
                 {file.name: file.read_bytes() for file in output.iterdir()}, original
             )
+
+    def test_jsonl_encoding_preserves_non_ascii_records(self) -> None:
+        records = [{"text": "a" * 65536}, {"text": "\u4e2d\u6587"}, {"text": "\U0001f680"}]
+        document = "\r\n".join(json.dumps(record, ensure_ascii=False) for record in records)
+        for encoding in (
+            "gb18030", "utf-8-sig", "utf-16", "utf-16-be", "utf-32", "utf-32-le",
+        ):
+            with self.subTest(encoding=encoding):
+                source = self.root / f"{encoding}.jsonl"
+                source.write_bytes(document.encode(encoding))
+                self.assertEqual(list(iter_jsonl(source)), records)
+                tasks = build_pretrain_ids._build_tasks([source], 32768)
+                decoded = [
+                    record for task in tasks for record in build_pretrain_ids._iter_jsonl_task(task)
+                ]
+                self.assertEqual(decoded, records)
