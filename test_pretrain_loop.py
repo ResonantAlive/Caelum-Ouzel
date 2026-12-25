@@ -11,7 +11,10 @@ import train
 from test_data_formats import _close_corpora, _write_corpus
 
 
-def run_pretrain(tmp_path, options, *, nonfinite=False, lengths=(9,) * 4, config=None):
+def run_pretrain(
+    tmp_path, options, *, nonfinite=False, lengths=(9,) * 4, config=None,
+    default_target=16,
+):
     corpus_path = _write_corpus(tmp_path, "fixture", list(lengths))
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text(
@@ -26,7 +29,8 @@ def run_pretrain(tmp_path, options, *, nonfinite=False, lengths=(9,) * 4, config
         "train.py", "--smoke", "--device", "cpu", "--manifest", str(manifest),
         "--tokenizer", str(tokenizer_path), "--out-dir", str(tmp_path / "training"),
         "--document-shuffle-buffer", "0", "--tokens-per-microbatch", "8",
-        "--target-tokens", "16", *options,
+        *(["--target-tokens", str(default_target)] if default_target is not None else []),
+        *options,
     ]
     samplers = []
     factory = train.PretrainPackedBatcher
@@ -108,3 +112,14 @@ def test_pretrain_respects_token_budget_below_full_accumulation(tmp_path):
     assert checkpoint["step"] == 1
     assert checkpoint["tokens_seen"] == 17
     assert checkpoint["extra"]["batcher"]["source_prediction_tokens"] == {"fixture": 17}
+
+
+def test_zero_spend_does_not_start_training(tmp_path):
+    import pytest
+
+    with pytest.raises(ValueError, match="must exceed the reserved amount"):
+        run_pretrain(tmp_path, [
+            "--budget-cny", "2",
+            "--reserve-cny", "2", "--price-per-hour", "1",
+            "--measured-tokens-per-second", "100",
+        ], default_target=None)

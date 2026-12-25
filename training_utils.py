@@ -615,16 +615,17 @@ def resolve_target_tokens(
             )
         if not 0.0 < throughput_safety_factor <= 1.0:
             raise ValueError("throughput_safety_factor must be in (0, 1]")
-        spend = max(0.0, float(budget_cny) - float(reserve_cny))
-        seconds = spend / float(price_per_hour) * 3600.0
-        return max(
-            1,
-            int(
-                seconds
-                * float(measured_tokens_per_second)
-                * throughput_safety_factor
-            ),
-        )
+        spend = float(budget_cny) - float(reserve_cny)
+        if not math.isfinite(spend) or spend <= 0:
+            raise ValueError("training budget must exceed the reserved amount")
+        price = float(price_per_hour)
+        throughput = float(measured_tokens_per_second)
+        if not math.isfinite(price) or not math.isfinite(throughput) or min(price, throughput) <= 0:
+            raise ValueError("hourly price and measured throughput must be finite and positive")
+        tokens = int(spend / price * 3600.0 * throughput * throughput_safety_factor)
+        if tokens <= 0:
+            raise ValueError("training budget does not cover one token")
+        return tokens
     return int(configured)
 
 
