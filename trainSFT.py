@@ -287,6 +287,8 @@ def evaluate(
             split="val",
         )
         supervised = int(cpu_batch.loss_mask.sum())
+        if not supervised:
+            continue
         batch = to_device(cpu_batch, device)
         with precision_context(device, config, fp8_enabled=fp8_enabled):
             output = model(
@@ -303,7 +305,7 @@ def evaluate(
         loss_sum += output.lm_loss.detach() * supervised
         supervised_tokens += supervised
     model.train()
-    return float(loss_sum / max(1, supervised_tokens))
+    return float(loss_sum / supervised_tokens) if supervised_tokens else float("nan")
 
 
 def main() -> None:

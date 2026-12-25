@@ -123,3 +123,20 @@ def test_dpo_message_prompt_and_completion_histories_share_context():
     assert extract_dpo_triplet(
         {"prompt": different, "chosen": [*prompt, chosen], "rejected": "bad"}
     ) == (None, None, None)
+
+
+def test_sft_evaluation_with_no_supervision_reports_nan():
+    import math
+
+    import trainSFT
+
+    model = Mock()
+    batcher = Mock(val_docs=[object()])
+    batcher.next_batch.return_value = SimpleNamespace(loss_mask=torch.zeros(2))
+    result = trainSFT.evaluate(
+        model, batcher, batches=1, tokens_per_microbatch=2, max_seq_len=2,
+        device=torch.device("cpu"), config={}, fp8_enabled=False,
+    )
+    assert math.isnan(result)
+    model.assert_not_called()
+    model.train.assert_called_once()
