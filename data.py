@@ -479,9 +479,9 @@ class PretrainPackedBatcher:
             split: {corpus.name: 0 for corpus in self.corpora}
             for split in ("train", "val")
         }
-        # Public/logging compatibility: training tokens remain available under
-        # the original flat name.
-        self.source_prediction_tokens = self._mix_prediction_tokens["train"]
+        # Late arrivals have nonzero virtual queue progress before they emit
+        # any predictions. Keep reported counts separate from that baseline.
+        self.source_prediction_tokens = {corpus.name: 0 for corpus in self.corpora}
         # A malformed validation split must fail loudly instead of spinning in
         # _piece forever while every sampled document has fewer than two tokens.
         self._val_usable_corpora: set[str] = set()
@@ -570,13 +570,14 @@ class PretrainPackedBatcher:
             for split in ("train", "val"):
                 progress = [
                     self._mix_prediction_tokens[split][old.name] / old.weight
-                    for old in self.corpora
+                    for old in self._available_corpora(split)
                 ]
                 baseline = min(progress) if progress else 0.0
                 self.pending[split][name] = None
                 self.document_buffers[split][name] = []
                 self._mix_prediction_tokens[split][name] = int(baseline * weight)
             self.source_documents[name] = 0
+            self.source_prediction_tokens[name] = 0
             self._val_invalid_documents[name] = 0
             self.corpora.append(corpus)
             canonical = self._canonical_entry(entry, corpus)
@@ -590,23 +591,24 @@ class PretrainPackedBatcher:
     def total_train_tokens(self) -> int:
         return sum(corpus.train_prediction_tokens for corpus in self.corpora)
 
-    def _choose_corpus(self, split: str) -> MemmapCorpus:
+    def _available_corpora(self, split: str) -> list[MemmapCorpus]:
         if split == "val":
-            available = [
+            return [
                 corpus
                 for corpus in self.corpora
                 if corpus.val_docs > 0 and corpus.name not in self._disabled_val_corpora
             ]
-            chooser = self.val_rng
-        else:
-            available = [
-                corpus
-                for corpus in self.corpora
-                if self.pending[split][corpus.name] is not None
-                or self.document_buffers[split][corpus.name]
-                or not corpus.exhausted
-            ]
-            chooser = self.rng
+        return [
+            corpus
+            for corpus in self.corpora
+            if self.pending[split][corpus.name] is not None
+            or self.document_buffers[split][corpus.name]
+            or not corpus.exhausted
+        ]
+
+    def _choose_corpus(self, split: str) -> MemmapCorpus:
+        available = self._available_corpora(split)
+        chooser = self.val_rng if split == "val" else self.rng
         if not available:
             if split == "val":
                 raise RuntimeError(
@@ -658,6 +660,8 @@ class PretrainPackedBatcher:
                 else None
             )
             self._mix_prediction_tokens[split][corpus.name] += consumed_inputs
+            if split == "train":
+                self.source_prediction_tokens[corpus.name] += consumed_inputs
             return piece
 
     def _next_document(self, split: str, corpus: MemmapCorpus) -> np.ndarray:
@@ -796,15 +800,14 @@ class PretrainPackedBatcher:
                 for split in ("train", "val"):
                     self.pending[split][name] = saved_pending.get(split)
         self.source_documents.update(state.get("source_documents", {}))
+        self.source_prediction_tokens.update(state.get("source_prediction_tokens", {}))
         saved_mix = state.get("mix_prediction_tokens")
         if isinstance(saved_mix, dict):
             for split in ("train", "val"):
                 if isinstance(saved_mix.get(split), dict):
                     self._mix_prediction_tokens[split].update(saved_mix[split])
         else:
-            self.source_prediction_tokens.update(
-                state.get("source_prediction_tokens", {})
-            )
+            self._mix_prediction_tokens["train"].update(self.source_prediction_tokens)
 
 
 def _cache_key(files: list[Path], tokenizer: Tokenizer, suffix: str) -> str:
