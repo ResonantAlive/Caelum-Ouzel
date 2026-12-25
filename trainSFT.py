@@ -772,6 +772,8 @@ def main() -> None:
             zip(cpu_batches, microbatch_supervised, microbatch_packed)
         ):
             batch = to_device(cpu_batch, device)
+            if fp8_enabled:
+                batch = batch.pad_for_fp8(pad_id)
             with precision_context(device, config, fp8_enabled=fp8_enabled):
                 output = model(
                     batch.input_ids,

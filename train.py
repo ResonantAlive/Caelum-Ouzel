@@ -1322,6 +1322,8 @@ def main() -> None:
                 break
             step_flops += _training_flops(raw_model.config, cpu_batch)
             batch = _batch_to_device(cpu_batch, device)
+            if fp8_enabled:
+                batch = batch.pad_for_fp8(pad_id)
             with precision_context(device, config, fp8_enabled=fp8_enabled):
                 output = model(
                     batch.input_ids,

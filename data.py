@@ -6,7 +6,7 @@ import json
 import math
 import os
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,20 @@ class PackedBatch:
     max_seqlen: int
     valid_len: int
     loss_mask: torch.Tensor
+
+    def pad_for_fp8(self, pad_id: int) -> PackedBatch:
+        """Align TE Linear rows, leaving attention boundaries and token counts intact."""
+        extra = (-self.input_ids.size(1)) % 8
+        if not extra:
+            return self
+        pad = torch.nn.functional.pad
+        return replace(
+            self,
+            input_ids=pad(self.input_ids, (0, extra), value=pad_id),
+            targets=pad(self.targets, (0, extra), value=-100),
+            position_ids=pad(self.position_ids, (0, extra), value=0),
+            loss_mask=pad(self.loss_mask, (0, extra), value=False),
+        )
 
     def as_tuple(self):
         return (

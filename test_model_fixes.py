@@ -1,0 +1,54 @@
+"""Regression tests for training shapes, checkpoint compatibility and inference."""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from data import PackedBatch
+from model import GPT, ModelConfig
+
+
+def tiny_model(**overrides):
+    settings = dict(
+        vocab_size=64, block_size=32, n_layer=1, n_head=2, n_kv_head=1,
+        n_embd=32, n_expert=2, expert_hidden_size=32, shared_expert_hidden_size=16,
+        use_transformer_engine=False, require_flash_attn_for_packing=False,
+        gradient_checkpointing=False, linear_cross_entropy_backend="standard",
+    )
+    return GPT(ModelConfig(**{**settings, **overrides}))
+
+
+class PackedFP8Tests(unittest.TestCase):
+    def test_partial_sft_batch_preserves_real_tokens_and_loss(self):
+        batch = PackedBatch(
+            input_ids=torch.arange(13)[None],
+            targets=torch.arange(1, 14)[None],
+            position_ids=torch.arange(13)[None],
+            cu_seqlens=torch.tensor([0, 13], dtype=torch.int32),
+            max_seqlen=13, valid_len=13,
+            loss_mask=torch.arange(13)[None] > 3,
+        )
+        padded = batch.pad_for_fp8(pad_id=7)
+        self.assertEqual(padded.input_ids.shape, (1, 16))
+        self.assertEqual(padded.valid_len, 13)
+        self.assertEqual(padded.cu_seqlens.tolist(), [0, 13])
+        self.assertEqual(padded.input_ids[0, 13:].tolist(), [7] * 3)
+        self.assertEqual(padded.targets[0, 13:].tolist(), [-100] * 3)
+        self.assertFalse(padded.loss_mask[0, 13:].any())
+        self.assertIs(padded.pad_for_fp8(pad_id=7), padded)
+        model = tiny_model(block_size=13)
+
+        def forward(item):
+            return model(
+                item.input_ids, item.targets, position_ids=item.position_ids,
+                cu_seqlens=item.cu_seqlens, max_seqlen=item.max_seqlen,
+                valid_len=item.valid_len, loss_mask=item.loss_mask,
+                sparse_loss=True, return_logits=False,
+            )
+
+        output = forward(batch)
+        actual = forward(padded)
+        torch.testing.assert_close(actual.loss, output.loss)
