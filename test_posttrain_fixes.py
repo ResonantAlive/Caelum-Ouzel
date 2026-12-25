@@ -67,3 +67,12 @@ def test_dpo_logs_validation_between_log_steps():
     assert records[0]["val_reward_accuracy"] == 0.25
     assert records[1]["val_loss"] is None
     assert records[1]["val_reward_accuracy"] is None
+
+
+def test_dpo_does_not_report_pair_loss_as_token_perplexity():
+    _, records = run_dpo(epochs=2, eval_interval=1)
+    for record in records:
+        assert record["loss"] > 0
+        assert record["val_loss"] > 0
+        assert record.get("ppl") is None
+        assert record.get("val_ppl") is None
