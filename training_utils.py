@@ -907,6 +907,19 @@ def load_model_weights(
     load_state_dict_compatible(model, state, strict=strict)
 
 
+def preallocate_cudagraph_grads(model: GPT) -> None:
+    # Native dispatch skips unrouted experts. AdamW must see None for those
+    # parameters or it will advance their moments and apply weight decay.
+    if any(not block.moe.routed.use_te_grouped for block in model.blocks):
+        raise ValueError(
+            "--compile-cudagraph-stable-grads is incompatible with native MoE "
+            "experts because unused experts must retain None gradients"
+        )
+    for parameter in model.parameters():
+        if parameter.requires_grad:
+            parameter.grad = torch.zeros_like(parameter, memory_format=torch.preserve_format)
+
+
 def optimizer_to_device(
     optimizer: torch.optim.Optimizer,
     device: torch.device,

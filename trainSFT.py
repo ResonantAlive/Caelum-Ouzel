@@ -34,6 +34,7 @@ from training_utils import (
     load_yaml,
     optimizer_to_device,
     perplexity,
+    preallocate_cudagraph_grads,
     precision_context,
     project_path,
     resolve_data_files,
@@ -563,12 +564,7 @@ def main() -> None:
                 "--compile-cudagraph-stable-grads requires a CUDA-Graph-capable "
                 "compile mode"
             )
-        for parameter in raw_model.parameters():
-            if parameter.requires_grad:
-                parameter.grad = torch.zeros_like(
-                    parameter,
-                    memory_format=torch.preserve_format,
-                )
+        preallocate_cudagraph_grads(raw_model)
         print("torch.compile: CUDA-Graph stable grad buffers preallocated", flush=True)
 
     out_dir = args.out_dir or (

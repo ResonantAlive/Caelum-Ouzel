@@ -39,6 +39,7 @@ from training_utils import (
     load_yaml,
     optimizer_to_device,
     perplexity,
+    preallocate_cudagraph_grads,
     precision_context,
     project_path,
     resolve_target_tokens,
@@ -1036,15 +1037,7 @@ def main() -> None:
                 "--compile-cudagraph-stable-grads requires a CUDA-Graph-capable "
                 "compile mode"
             )
-        # CUDAGraph replay requires the grad tensor addresses to survive every
-        # microbatch.  Do this after resume, then keep ``set_to_none=False`` in
-        # the step loop.  It changes neither the gradients nor checkpoint data.
-        for parameter in raw_model.parameters():
-            if parameter.requires_grad:
-                parameter.grad = torch.zeros_like(
-                    parameter,
-                    memory_format=torch.preserve_format,
-                )
+        preallocate_cudagraph_grads(raw_model)
         print("torch.compile: CUDA-Graph stable grad buffers preallocated", flush=True)
 
     output_dir = args.out_dir or (

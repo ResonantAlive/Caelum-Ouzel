@@ -10,6 +10,7 @@ import torch
 
 from data import PackedBatch
 from model import GPT, ModelConfig
+from training_utils import preallocate_cudagraph_grads
 
 
 def tiny_model(**overrides):
@@ -98,6 +99,14 @@ class GenerationTests(unittest.TestCase):
                                     temperature=0, eos_token_id=3)
         self.assertEqual(result.tolist(), [[1, 3, 3], [2, 4, 3]])
         self.assertEqual(forward.call_count, 2)
+
+
+class StableGradientTests(unittest.TestCase):
+    def test_native_dispatch_rejects_stable_gradients_before_allocating_them(self):
+        model = tiny_model()
+        with self.assertRaisesRegex(ValueError, "incompatible with native MoE"):
+            preallocate_cudagraph_grads(model)
+        self.assertTrue(all(p.grad is None for p in model.parameters()))
 
 
 class DPOAlignmentTests(unittest.TestCase):
