@@ -101,3 +101,25 @@ def test_dpo_discards_pairs_with_an_identical_truncated_response():
     chosen, rejected = dataset[0]
     assert chosen[1][-1] == ord("b")
     assert rejected[1][-1] == ord("c")
+
+
+def test_dpo_message_prompt_and_completion_histories_share_context():
+    from training_utils import extract_dpo_triplet
+
+    prompt = [{"role": "system", "content": "rules"}, {"role": "user", "content": "Q"}]
+    chosen = {"role": "assistant", "content": "good"}
+    rejected = {"role": "assistant", "content": "bad"}
+    rendered = "<|system|>\nrules\n<|user|>\nQ"
+    assert extract_dpo_triplet(
+        {"prompt": prompt, "chosen": [chosen], "rejected": [rejected]}
+    ) == (rendered, "good", "bad")
+    assert extract_dpo_triplet(
+        {"chosen": [chosen], "rejected": [*prompt, rejected]}
+    ) == (rendered, "good", "bad")
+    different = [{"role": "user", "content": "different"}]
+    assert extract_dpo_triplet(
+        {"chosen": [*prompt, chosen], "rejected": [*different, rejected]}
+    ) == (None, None, None)
+    assert extract_dpo_triplet(
+        {"prompt": different, "chosen": [*prompt, chosen], "rejected": "bad"}
+    ) == (None, None, None)

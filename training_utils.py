@@ -342,12 +342,22 @@ def extract_dpo_triplet(
         prompt = str(record["instruction"])
         if str(record.get("input", "")).strip():
             prompt += "\n" + str(record["input"])
+    if isinstance(prompt, list):
+        prompt = render_messages(prompt)
+    elif prompt is not None:
+        prompt = str(prompt)
+    chosen_context = rejected_context = None
     if isinstance(chosen, list):
-        inferred_prompt, chosen_text = _conversation_response(chosen)
-        prompt = prompt if prompt is not None else inferred_prompt
-        chosen = chosen_text
+        chosen_context, chosen = _conversation_response(chosen)
     if isinstance(rejected, list):
-        _, rejected = _conversation_response(rejected)
+        rejected_context, rejected = _conversation_response(rejected)
+    if prompt is None:
+        prompt = chosen_context or rejected_context
+    if prompt is not None and any(
+        context and format_prompt(context) != format_prompt(prompt)
+        for context in (chosen_context, rejected_context)
+    ):
+        return None, None, None
     return (
         None if prompt is None else str(prompt),
         None if chosen is None else str(chosen),
