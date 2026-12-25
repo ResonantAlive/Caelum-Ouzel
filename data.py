@@ -176,6 +176,7 @@ class MemmapCorpus:
         val_docs: int,
         seed: int,
         shard_cache: BinaryShardCache | None = None,
+        expected_build_identity: str | None = None,
     ) -> None:
         self.name = name
         self.path = path
@@ -190,8 +191,9 @@ class MemmapCorpus:
                     "incomplete build"
                 )
             try:
-                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                metadata_bytes = metadata_path.read_bytes()
+                metadata = json.loads(metadata_bytes.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise ValueError(f"invalid corpus metadata: {metadata_path}") from exc
             if metadata.get("complete") is not True:
                 raise ValueError(f"corpus is not marked complete: {metadata_path}")
@@ -230,6 +232,13 @@ class MemmapCorpus:
                     )
             if "dtype" not in metadata:
                 raise ValueError(f"corpus metadata has no dtype: {metadata_path}")
+
+        if directory_mode:
+            self.build_identity = hashlib.sha256(metadata_bytes).hexdigest()
+        else:
+            stat = path.stat()
+            self.build_identity = f"legacy:{stat.st_size}:{stat.st_mtime_ns}"
+        self.validate_build_identity(expected_build_identity)
 
         dtype_name = metadata.get(
             "dtype",
@@ -376,6 +385,10 @@ class MemmapCorpus:
     @property
     def exhausted(self) -> bool:
         return self.train_counter >= self.train_docs
+
+    def validate_build_identity(self, expected: str | None) -> None:
+        if expected is not None and self.build_identity != expected:
+            raise ValueError(f"corpus build identity changed at {self.path}")
 
     def state_dict(self) -> dict[str, int]:
         return {
@@ -539,12 +552,14 @@ class PretrainPackedBatcher:
                 raw_path if raw_path.is_absolute() else self.manifest_path.parent / raw_path
             ).resolve()
             name = str(entry.get("name", corpus_path.name))
+            expected_build_identity = entry.get("build_identity")
             if name in existing_by_name:
                 if existing_by_name[name].path.resolve() != corpus_path:
                     raise ValueError(
                         f"new corpus name {name!r} conflicts with existing path "
                         f"{existing_by_name[name].path}"
                     )
+                existing_by_name[name].validate_build_identity(expected_build_identity)
                 continue
             if corpus_path in existing_paths:
                 raise ValueError(
@@ -563,6 +578,7 @@ class PretrainPackedBatcher:
                 val_docs=int(entry.get("val_docs", self._default_val_docs)),
                 seed=self._corpus_seed_base + 1009 * len(self.corpora),
                 shard_cache=self.shard_cache,
+                expected_build_identity=expected_build_identity,
             )
             # Match the current virtual time of the fair queue. This takes
             # effect only for future documents and leaves all existing sampler
@@ -581,6 +597,7 @@ class PretrainPackedBatcher:
             self._val_invalid_documents[name] = 0
             self.corpora.append(corpus)
             canonical = self._canonical_entry(entry, corpus)
+            canonical["build_identity"] = corpus.build_identity
             self._corpus_entries.append(canonical)
             existing_by_name[name] = corpus
             existing_paths.add(corpus_path)

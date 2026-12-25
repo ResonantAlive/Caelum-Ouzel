@@ -105,3 +105,21 @@ class CorpusTests(unittest.TestCase):
                     record for task in tasks for record in build_pretrain_ids._iter_jsonl_task(task)
                 ]
                 self.assertEqual(decoded, records)
+
+
+    def test_resume_rejects_rebuilt_dynamic_corpus(self) -> None:
+        late = _write_corpus(self.root, "late", [5] * 24)
+        first = self.batcher()
+        first.add_corpora([{"path": "late"}])
+        state = first.state_dict()
+
+        metadata_file = late / "corpus.json"
+        metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+        metadata["build_fingerprint"] = "different-fingerprint"
+        metadata_file.write_text(json.dumps(metadata), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "corpus build identity changed"):
+            self.batcher().load_state_dict(state)
+
+        # Checkpoints written before dynamic identities remain loadable.
+        state["corpus_entries"][-1].pop("build_identity")
+        self.batcher().load_state_dict(state)
