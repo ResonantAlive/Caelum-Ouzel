@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
+from unittest.mock import Mock, patch
+
+import build_pretrain_ids
 
 from data import PretrainPackedBatcher
 from test_data_formats import _close_corpora, _write_corpus
@@ -59,3 +63,27 @@ class CorpusTests(unittest.TestCase):
         for stream in (batcher, restored):
             stream.next_batch(tokens_per_microbatch=8, max_seq_len=8)
             self.assertEqual(stream.source_prediction_tokens["late"], 20)
+
+
+    def test_empty_source_preserves_existing_shards(self) -> None:
+        source = self.root / "empty.jsonl"
+        source.touch()
+        output = self.root / "base"
+        original = {file.name: file.read_bytes() for file in output.iterdir()}
+        for fresh in (False, True):
+            args = Namespace(
+                config=None, tokenizer=source, input=source, output=output,
+                workers=1, fresh=fresh, exclude=[], chunk_mb=1,
+            )
+            tokenizer = Mock(get_vocab_size=Mock(return_value=1000))
+            with (
+                patch.object(build_pretrain_ids, "parse_args", return_value=args),
+                patch.object(build_pretrain_ids, "load_yaml", return_value={}),
+                patch.object(build_pretrain_ids, "load_tokenizer", return_value=tokenizer),
+                patch.object(build_pretrain_ids, "token_id", return_value=1),
+                self.assertRaisesRegex(SystemExit, "no nonempty input tasks"),
+            ):
+                build_pretrain_ids.main()
+            self.assertEqual(
+                {file.name: file.read_bytes() for file in output.iterdir()}, original
+            )

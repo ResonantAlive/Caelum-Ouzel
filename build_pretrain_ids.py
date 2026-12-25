@@ -5,7 +5,9 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -322,7 +324,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--fresh",
         action="store_true",
-        help="Delete only existing part-*.bin/length metadata in the exact output directory.",
+        help="Rebuild the corpus and replace existing shards after encoding succeeds.",
     )
     return parser.parse_args()
 
@@ -342,21 +344,13 @@ def main() -> None:
     workers = max(1, min(22, workers))
     input_path = args.input.resolve()
     output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=True)
-
-    if args.fresh:
-        for path in output.glob("part-*.bin"):
-            path.unlink()
-        for path in output.glob("part-*.bin.lengths.npy"):
-            path.unlink()
-        for path in output.glob("part-*.task.json"):
-            path.unlink()
-        (output / "corpus.json").unlink(missing_ok=True)
 
     files = _input_files(input_path, args.exclude)
     if not files:
         raise SystemExit(f"no JSONL or Parquet input files found at {input_path}")
     tasks = _build_tasks(files, max(1, args.chunk_mb) * 1024 * 1024)
+    if not tasks:
+        raise SystemExit(f"no nonempty input tasks found at {input_path}")
     tokenizer_file = project_path(tokenizer_path).resolve()
     tokenizer_sha256 = hashlib.sha256(tokenizer_file.read_bytes()).hexdigest()
     build_identity = {
@@ -367,7 +361,9 @@ def main() -> None:
         "dtype": np.dtype(dtype).name,
     }
     fingerprints = [_task_fingerprint(task, build_identity) for task in tasks]
-    _validate_resume_outputs(output, tasks, fingerprints)
+    output.mkdir(parents=True, exist_ok=True)
+    if not args.fresh:
+        _validate_resume_outputs(output, tasks, fingerprints)
     print(
         f"input={input_path} files={len(files):,} tasks={len(tasks):,} "
         f"workers={workers} dtype={np.dtype(dtype).name}",
@@ -378,36 +374,52 @@ def main() -> None:
     total_documents = 0
     total_tokens = 0
     completed = 0
-    with ProcessPoolExecutor(
-        max_workers=workers,
-        mp_context=context,
-        initializer=_init_worker,
-        initargs=(
-            str(project_path(tokenizer_path).resolve()),
-            eos_id,
-            np.dtype(dtype).name,
-        ),
-    ) as executor:
-        futures = {
-            executor.submit(
-                _encode_task,
-                task,
-                str(output),
-                fingerprints[task.task_id],
-            ): task
-            for task in tasks
-        }
-        with tqdm(total=len(futures), desc="encode shards") as progress:
-            for future in as_completed(futures):
-                result = future.result()
-                total_documents += int(result["documents"])
-                total_tokens += int(result["tokens"])
-                completed += 1
-                progress.update(1)
-                progress.set_postfix(
-                    docs=f"{total_documents/1e6:.2f}M",
-                    tokens=f"{total_tokens/1e9:.2f}B",
-                )
+    staging = (
+        tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent)
+        if args.fresh
+        else nullcontext(output)
+    )
+    with staging as directory:
+        build_dir = Path(directory)
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=context,
+            initializer=_init_worker,
+            initargs=(
+                str(project_path(tokenizer_path).resolve()),
+                eos_id,
+                np.dtype(dtype).name,
+            ),
+        ) as executor:
+            futures = {
+                executor.submit(
+                    _encode_task,
+                    task,
+                    str(build_dir),
+                    fingerprints[task.task_id],
+                ): task
+                for task in tasks
+            }
+            with tqdm(total=len(futures), desc="encode shards") as progress:
+                for future in as_completed(futures):
+                    result = future.result()
+                    total_documents += int(result["documents"])
+                    total_tokens += int(result["tokens"])
+                    completed += 1
+                    progress.update(1)
+                    progress.set_postfix(
+                        docs=f"{total_documents/1e6:.2f}M",
+                        tokens=f"{total_tokens/1e9:.2f}B",
+                    )
+
+        if total_documents == 0:
+            raise SystemExit(f"no documents with usable text found at {input_path}")
+        if args.fresh:
+            # A failed encode leaves the old build readable. Hide its commit
+            # marker before publishing the successfully encoded replacements.
+            (output / "corpus.json").unlink(missing_ok=True)
+            for file in build_dir.iterdir():
+                os.replace(file, output / file.name)
 
     expected_files: set[str] = set()
     shard_files: list[str] = []

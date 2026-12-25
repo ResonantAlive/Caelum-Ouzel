@@ -84,6 +84,17 @@ class PretrainDataIntegrityTest(unittest.TestCase):
             ["part-000000.bin"],
         )
 
+    def test_fresh_with_no_usable_records_preserves_previous_build(self) -> None:
+        self._write_document("a.jsonl", "alpha document")
+        first = self._build(fresh=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        original = {file.name: file.read_bytes() for file in self.output.iterdir()}
+        self._write_document("a.jsonl", " ")
+        second = self._build(fresh=True)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("no documents with usable text", second.stderr)
+        self.assertEqual({file.name: file.read_bytes() for file in self.output.iterdir()}, original)
+
     def test_loader_rejects_incomplete_or_mismatched_corpus(self) -> None:
         self._write_document("a.jsonl", "alpha document")
         self.assertEqual(self._build(fresh=True).returncode, 0)
