@@ -1239,6 +1239,7 @@ def main() -> None:
     progress = trange(start_step, final_step, desc="pretrain")
 
     stopped_for_data = False
+    stopped_for_nonfinite = False
     for step in progress:
         elapsed_hours = (time.perf_counter() - wall_start) / 3600.0
         wall_limit_reached = (
@@ -1381,6 +1382,7 @@ def main() -> None:
         )
         finite = bool(torch.isfinite(grad_norm))
         if not finite:
+            stopped_for_nonfinite = True
             optimizer.zero_grad(set_to_none=not cudagraph_stable_grads)
             scaler.update()
             if prefetcher is not None:
@@ -1526,6 +1528,8 @@ def main() -> None:
     if prefetcher is not None:
         prefetcher.close()
     dashboard.close()
+    if stopped_for_nonfinite:
+        raise SystemExit("Training stopped because a gradient was non-finite.")
     if stopped_for_data:
         raise SystemExit(
             "Training data ran out before the token target. "

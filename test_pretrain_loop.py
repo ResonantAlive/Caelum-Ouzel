@@ -63,7 +63,8 @@ def run_pretrain(
 
 
 def test_nonfinite_pretrain_checkpoint_rewinds_unprefetched_sampler(tmp_path):
-    _, saves, _ = run_pretrain(tmp_path, ["--no-corpus-refresh"], nonfinite=True)
+    status, saves, _ = run_pretrain(tmp_path, ["--no-corpus-refresh"], nonfinite=True)
+    assert "non-finite" in status
     checkpoint, = saves
     assert checkpoint["step"] == checkpoint["tokens_seen"] == 0
     sampler = checkpoint["extra"]["batcher"]

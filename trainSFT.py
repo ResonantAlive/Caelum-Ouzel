@@ -677,6 +677,7 @@ def main() -> None:
             "run_identity": run_identity,
         }
 
+    stopped_for_nonfinite = False
     for step in progress:
         if stop["requested"]:
             if not benchmark_steps:
@@ -807,6 +808,7 @@ def main() -> None:
         )
         finite = bool(torch.isfinite(grad_norm))
         if not finite:
+            stopped_for_nonfinite = True
             optimizer.zero_grad(set_to_none=not cudagraph_stable_grads)
             scaler.update()
             if prefetcher is not None:
@@ -931,6 +933,8 @@ def main() -> None:
     if prefetcher is not None:
         prefetcher.close()
     dashboard.close()
+    if stopped_for_nonfinite:
+        raise SystemExit("Training stopped because a gradient was non-finite.")
 
 if __name__ == "__main__":
     main()

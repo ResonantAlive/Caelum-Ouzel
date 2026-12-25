@@ -812,6 +812,7 @@ def main() -> None:
     model.train()
     progress = trange(start_step, max_steps, desc="dpo")
     last_val = (float("nan"), float("nan"))
+    stopped_for_nonfinite = False
     for step in progress:
         if stop["requested"]:
             save_checkpoint(
@@ -876,6 +877,7 @@ def main() -> None:
         )
         finite = bool(torch.isfinite(grad_norm))
         if not finite:
+            stopped_for_nonfinite = True
             optimizer.zero_grad(set_to_none=True)
             scaler.update()
             sample_cursor = step_sample_cursor
@@ -964,6 +966,8 @@ def main() -> None:
             )
 
     dashboard.close()
+    if stopped_for_nonfinite:
+        raise SystemExit("Training stopped because a gradient was non-finite.")
 
 if __name__ == "__main__":
     main()

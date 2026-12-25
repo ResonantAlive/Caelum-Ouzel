@@ -50,5 +50,6 @@ def run_sft(tmp_path, options, *, nonfinite=False):
 
 
 def test_nonfinite_sft_benchmark_never_saves_checkpoint(tmp_path):
-    _, saves, _ = run_sft(tmp_path, ["--benchmark-steps", "1"], nonfinite=True)
+    status, saves, _ = run_sft(tmp_path, ["--benchmark-steps", "1"], nonfinite=True)
+    assert "non-finite" in status
     assert not saves
