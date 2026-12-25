@@ -147,3 +147,12 @@ def test_cpt_wall_limit_preserves_one_pass_default():
         trainCPT.main()
     assert "--one-epoch" in received
     assert received[received.index("--max-wall-hours") + 1] == "1"
+
+
+def test_pretrain_perplexity_uses_only_language_model_loss(tmp_path):
+    import math
+
+    _, _, dashboard = run_pretrain(tmp_path, [])
+    metrics = dashboard.return_value.log.call_args.kwargs
+    assert metrics["loss"] > metrics["lm_loss"]
+    assert metrics["ppl"] == math.exp(metrics["lm_loss"])

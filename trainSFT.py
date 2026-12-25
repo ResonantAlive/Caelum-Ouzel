@@ -33,6 +33,7 @@ from training_utils import (
     load_tokenizer,
     load_yaml,
     optimizer_to_device,
+    perplexity,
     precision_context,
     project_path,
     resolve_data_files,
@@ -718,6 +719,7 @@ def main() -> None:
         step_tokens_seen = tokens_seen
         step_packed_tokens_seen = packed_tokens_seen
         loss_total = torch.zeros((), device=device)
+        lm_loss_total = torch.zeros((), device=device)
         supervised = 0
         step_flops = 0.0
         cpu_batches: list[PackedBatch] = []
@@ -802,6 +804,8 @@ def main() -> None:
                 )
             scaler.scale(loss).backward()
             loss_total += loss.detach()
+            if should_log:
+                lm_loss_total += output.lm_loss.detach() * supervised_weight
         scaler.unscale_(optimizer)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             raw_model.parameters(), float(section.get("grad_clip", 1.0)), foreach=True
@@ -878,6 +882,7 @@ def main() -> None:
             )
         if should_log:
             logged_loss = float(loss_total)
+            logged_lm_loss = float(lm_loss_total) if supervised else None
             logged_val = None if not did_eval or math.isnan(last_val) else last_val
             compute_tokens_per_second = step_packed_tokens / max(step_seconds, 1e-9)
             useful_tflops = step_flops / max(step_seconds, 1e-9) / 1e12
@@ -890,9 +895,10 @@ def main() -> None:
                 step=step + 1,
                 tokens=tokens_seen,
                 loss=logged_loss,
+                lm_loss=logged_lm_loss,
                 val_loss=logged_val,
-                ppl=math.exp(min(logged_loss, 20.0)),
-                val_ppl=None if logged_val is None else math.exp(min(logged_val, 20.0)),
+                ppl=perplexity(logged_lm_loss),
+                val_ppl=perplexity(logged_val),
                 grad_norm=float(grad_norm),
                 compute_tokens_per_second=compute_tokens_per_second,
                 end_to_end_tokens_per_second=end_to_end_tokens_per_second,

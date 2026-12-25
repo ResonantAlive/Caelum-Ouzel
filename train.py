@@ -38,6 +38,7 @@ from training_utils import (
     load_tokenizer,
     load_yaml,
     optimizer_to_device,
+    perplexity,
     precision_context,
     project_path,
     resolve_target_tokens,
@@ -1301,6 +1302,7 @@ def main() -> None:
 
         optimizer.zero_grad(set_to_none=not cudagraph_stable_grads)
         loss_sum = torch.zeros((), device=device)
+        lm_loss_sum = torch.zeros((), device=device)
         step_tokens = 0
         step_flops = 0.0
         should_log = (
@@ -1352,6 +1354,8 @@ def main() -> None:
                 scaled_loss = output.loss * (batch.valid_len / planned_step_tokens)
             scaler.scale(scaled_loss).backward()
             loss_sum += scaled_loss.detach()
+            if should_log:
+                lm_loss_sum += output.lm_loss.detach() * batch.valid_len
             step_tokens += batch.valid_len
 
         if stopped_for_data:
@@ -1487,6 +1491,7 @@ def main() -> None:
 
         if should_log:
             logged_loss = float(loss_sum)
+            logged_lm_loss = float(lm_loss_sum / step_tokens)
             logged_val = None if not did_eval or math.isnan(last_eval) else last_eval
             end_to_end_tokens_per_second = (
                 (tokens_seen - session_start_tokens)
@@ -1497,9 +1502,10 @@ def main() -> None:
                 step=step + 1,
                 tokens=tokens_seen,
                 loss=logged_loss,
+                lm_loss=logged_lm_loss,
                 val_loss=logged_val,
-                ppl=math.exp(min(logged_loss, 20.0)),
-                val_ppl=None if logged_val is None else math.exp(min(logged_val, 20.0)),
+                ppl=perplexity(logged_lm_loss),
+                val_ppl=perplexity(logged_val),
                 grad_norm=float(grad_norm),
                 compute_tokens_per_second=tokens_per_second,
                 end_to_end_tokens_per_second=end_to_end_tokens_per_second,

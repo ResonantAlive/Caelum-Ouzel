@@ -561,6 +561,15 @@ def precision_context(
         yield
 
 
+def perplexity(lm_loss: float | None) -> float | None:
+    if lm_loss is None or not math.isfinite(lm_loss):
+        return None
+    try:
+        return math.exp(lm_loss)
+    except OverflowError:
+        return None
+
+
 def cosine_lr(
     step: int,
     max_steps: int,

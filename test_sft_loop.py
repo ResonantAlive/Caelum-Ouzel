@@ -53,3 +53,12 @@ def test_nonfinite_sft_benchmark_never_saves_checkpoint(tmp_path):
     status, saves, _ = run_sft(tmp_path, ["--benchmark-steps", "1"], nonfinite=True)
     assert "non-finite" in status
     assert not saves
+
+
+def test_sft_perplexity_uses_only_language_model_loss(tmp_path):
+    import math
+
+    _, _, dashboard = run_sft(tmp_path, [])
+    metrics = dashboard.return_value.log.call_args.kwargs
+    assert metrics["loss"] > metrics["lm_loss"]
+    assert metrics["ppl"] == math.exp(metrics["lm_loss"])
